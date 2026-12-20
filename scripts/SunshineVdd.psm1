@@ -873,6 +873,31 @@ function Get-VddWin32ErrorText {
     }
 }
 
+# Variables Sunshine sets for prep commands (src/process.cpp, proc_t::execute): the app being
+# launched and the client's launch request.
+$script:SunshineEnvironmentNames = @(
+    'SUNSHINE_APP_ID', 'SUNSHINE_APP_NAME', 'SUNSHINE_CLIENT_NAME',
+    'SUNSHINE_CLIENT_WIDTH', 'SUNSHINE_CLIENT_HEIGHT', 'SUNSHINE_CLIENT_FPS', 'SUNSHINE_CLIENT_HDR',
+    'SUNSHINE_CLIENT_GCMAP', 'SUNSHINE_CLIENT_HOST_AUDIO', 'SUNSHINE_CLIENT_ENABLE_SOPS',
+    'SUNSHINE_CLIENT_AUDIO_CONFIGURATION', 'SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS'
+)
+
+# Logs every SUNSHINE_* environment variable: the known ones in a fixed order ("(not set)" when
+# missing, e.g. in a manual run), then any others a newer Sunshine version adds.
+function Write-VddSunshineEnvironment {
+    $known = @{}
+    $parts = @()
+    foreach ($name in $script:SunshineEnvironmentNames) {
+        $known[$name] = $true
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($null -eq $value) { $value = '(not set)' }
+        $parts += "$name=$value"
+    }
+    $others = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'SUNSHINE_*' -and -not $known.ContainsKey($_.Name.ToUpperInvariant()) } | Sort-Object Name)
+    foreach ($o in $others) { $parts += "$($o.Name)=$($o.Value)" }
+    Write-VddLog ('Sunshine environment: ' + ($parts -join ' '))
+}
+
 # Logs the session, the desktops this process can see, and whether Windows lets it change the
 # display configuration (the same check Sunshine's display code uses before applying a layout).
 function Write-VddDesktopAccess {
@@ -1257,7 +1282,7 @@ function Set-VddDpiScale {
 # $ConfigPath overrides them. Returns 0 when scaling is turned off in the file.
 function Get-VddScaleForResolution {
     param([Parameter(Mandatory)][int]$Width, [Parameter(Mandatory)][int]$Height, [string]$ConfigPath)
-    # Rules compare against the shorter side, so a portrait iPad mode scales like the landscape one.
+    # Rules compare against the shorter side, so a portrait mode scales like its landscape version.
     $rules = @(
         @{ minShortSide = 1600; scale = 200 },
         @{ minShortSide = 1440; scale = 150 },

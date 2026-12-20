@@ -286,7 +286,7 @@ function Invoke-SunshineVddInstaller {
     Write-Step 'Adding the prep command to sunshine.conf'
     if (Update-SunshineConfig $confPath $entry) { Restart-Sunshine }
 
-    Write-Step 'Done. Connect from Moonlight on the iPad; the stream uses an iPad-shaped virtual display.'
+    Write-Step "Done. Connect from any Moonlight client; the stream uses a virtual display in the client's own resolution and refresh rate."
     Write-Note "Log file: $(Join-Path $Options.InstallDirectory 'logs\sunshine-vdd.log')"
 }
 

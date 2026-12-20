@@ -5,8 +5,10 @@ to a [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-
 that uses the client's own resolution and refresh rate. When you quit the app in Moonlight, they
 turn the virtual display off and restore your normal monitor setup.
 
-Streaming from an iPad then fills the iPad screen (4:3, for example 2732x2048) instead of showing
-the PC monitor's 16:9 picture with black bars.
+Any Moonlight client (phone, tablet, laptop, handheld or TV) then gets a picture that fills its
+screen at its own resolution and aspect ratio, instead of the PC monitor's picture scaled down
+with black bars. For example, a 4:3 tablet at 2732x2048 gets a 2732x2048 desktop rather than a
+letterboxed 16:9 one.
 
 > **Status:** these scripts have not yet been tested on real hardware. Please open an issue with
 > the log file (see [Troubleshooting](#troubleshooting)) if something goes wrong.
@@ -26,13 +28,14 @@ the PC monitor's 16:9 picture with black bars.
    It copies the scripts to `C:\ProgramData\SunshineVirtualDisplay`, adds the do/undo prep
    command to Sunshine's `sunshine.conf` (keeping your other prep commands and saving a backup),
    and restarts the Sunshine service.
-3. **Connect from the iPad.** In Moonlight's settings, set the resolution to the iPad's native
-   resolution and choose a frame rate. Then start any app. The host switches to a virtual display
-   with that exact mode and streams it.
-4. **Quit the app when you're done**: in Moonlight, tap the running app (or long-press it) and
-   choose **Quit App**. This turns the virtual display off and brings your normal displays back.
-   Just closing the stream on the iPad only disconnects. The app keeps running on the host and the
-   virtual display stays on. See [Ending the session](#ending-the-session).
+3. **Connect from your client.** In Moonlight's settings, set the resolution to the device's
+   native resolution (or any resolution you want) and choose a frame rate. Then start any app. The
+   host switches to a virtual display with that exact mode and streams it.
+4. **Quit the app when you're done**: in Moonlight, open the running app's menu (right-click,
+   long-press or tap it, depending on the client) and choose **Quit App**. This turns the virtual
+   display off and brings your normal displays back. Just closing the stream on the client only
+   disconnects. The app keeps running on the host and the virtual display stays on. See
+   [Ending the session](#ending-the-session).
 
 By default the physical monitors stay on while streaming. To turn them off, run the installer with
 one of these options (see [Physical monitors while streaming](#physical-monitors-while-streaming)):
@@ -50,6 +53,9 @@ Sunshine runs *global prep commands* around every app it streams. It runs the **
 when an app is launched and the **undo** command when that app is quit (see
 [Ending the session](#ending-the-session)). It passes the client's requested mode in the
 `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT` and `SUNSHINE_CLIENT_FPS` environment variables.
+Both scripts log every `SUNSHINE_*` variable Sunshine sets (app ID and name, client name, mode,
+HDR, gamepad mask, host audio, SOPS, and audio configuration) at the start of each run, so the log
+shows which client asked for what.
 
 `Connect-VirtualDisplay.ps1` (do):
 
@@ -65,7 +71,7 @@ when an app is launched and the **undo** command when that app is quit (see
    turns off every physical display but one (`SetDisplayConfig`). See
    [Physical monitors while streaming](#physical-monitors-while-streaming).
 6. Sets the virtual display's Windows scaling to suit the client's resolution, for example 200% for
-   an iPad (see [Display scaling](#display-scaling)).
+   a client whose shorter side is 1600 pixels or more (see [Display scaling](#display-scaling)).
 
 If any step fails, the script puts the saved layout back and disables the device again if it
 was disabled before, so the physical monitor stays usable. It then exits with code 1, so Sunshine
@@ -115,15 +121,16 @@ In Sunshine's source (`proc_t::terminate()` in `src/process.cpp`), undo runs whe
 - the app's own process exits. The default **Desktop** app has no process, so it never ends by
   itself.
 
-When the stream just stops (you close it on the iPad, switch away from Moonlight, or lose the
+When the stream just stops (you close it on the client, switch away from Moonlight, or lose the
 network), Sunshine only pauses the app. It doesn't run undo, and the virtual display stays on so
-that you can resume where you left off. Moonlight for iPad and iPhone has no setting that quits the
-app when the stream ends. To end the session:
+that you can resume where you left off. Some Moonlight clients (iOS and iPadOS, for example) have no
+setting that quits the app when the stream ends. To end the session:
 
 1. In Moonlight, open the host's app list.
-2. Tap the app that is still running (or long-press it) and choose **Quit App**.
+2. Open the menu of the app that is still running (right-click, long-press or tap it) and choose
+   **Quit App**.
 
-If you're away from the iPad, use **Force Close** on the **Troubleshooting** page of the Sunshine web
+If you're away from the client, use **Force Close** on the **Troubleshooting** page of the Sunshine web
 UI (`https://localhost:47990`), or restart the Sunshine service.
 
 ## Physical monitors while streaming
@@ -179,7 +186,8 @@ If the monitors don't come back:
 
 ## Display scaling
 
-A high-resolution client such as an iPad (2732x2048) shows tiny text at 100% scaling. After setting
+A high-resolution client, such as a tablet, a high-DPI laptop or a 4K TV, shows tiny text at 100%
+scaling. After setting
 the mode, the connect script picks a Windows scale from the client's resolution and applies it to
 the virtual display straight away. The disconnect script puts the previous scale back.
 
@@ -197,9 +205,7 @@ overwrites it on later runs, so your edits survive updates:
 ```json
 {
     "enabled": true,
-    "resolutions": {
-        "2732x2048": 200
-    },
+    "resolutions": {},
     "rules": [
         { "minShortSide": 1600, "scale": 200 },
         { "minShortSide": 1440, "scale": 150 },
@@ -209,7 +215,9 @@ overwrites it on later runs, so your edits survive updates:
 }
 ```
 
-- Add a line under `resolutions` (`"WIDTHxHEIGHT": percent`) to give one client its own scale.
+- Add an entry under `resolutions` to give one resolution its own scale, whichever client asks
+  for it. For example, `"resolutions": { "2560x1600": 150, "3840x2160": 200 }`. Entries take
+  precedence over `rules`.
 - Edit `rules` to change the defaults for every client. If the file is missing, the script uses
   these same rules.
 - Set `"enabled": false`, or add `-NoScaling` to the do command, to leave scaling alone.
@@ -331,9 +339,9 @@ Run these from an **elevated** PowerShell window on the host, with Sunshine idle
 
 ```powershell
 cd C:\ProgramData\SunshineVirtualDisplay
-# Switch to an iPad Pro 12.9" mode at 60 Hz
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Connect-VirtualDisplay.ps1 -Width 2732 -Height 2048 -RefreshRate 60
-# ...the virtual display should now be primary at 2732x2048...
+# Switch to a 2560x1600 mode at 60 Hz (use your client's resolution)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Connect-VirtualDisplay.ps1 -Width 2560 -Height 1600 -RefreshRate 60
+# ...the virtual display should now be primary at 2560x1600...
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Disconnect-VirtualDisplay.ps1
 ```
 
@@ -341,13 +349,13 @@ If you run the test from a Remote Desktop session, the result won't match a real
 RDP replaces the console displays. Run it at the machine, or through Sunshine itself.
 
 Then test through Sunshine: connect from Moonlight, start an app, check that the stream fills the
-iPad, quit the app (**Quit App** in Moonlight, not just closing the stream), and check that the
+client's screen, quit the app (**Quit App** in Moonlight, not just closing the stream), and check that the
 virtual display is gone and the normal monitors come back.
 
 ## Troubleshooting
 
 - **Log file:** `C:\ProgramData\SunshineVirtualDisplay\logs\sunshine-vdd.log`. Each run logs the
-  requested mode, the driver device and its status, the display list before and after each change,
+  Sunshine environment (`Sunshine environment: SUNSHINE_APP_ID=...`), the requested mode, the driver device and its status, the display list before and after each change,
   and the Windows error code of any failed call. The previous log is kept as `sunshine-vdd.log.1`.
   Sunshine's own log (**Troubleshooting** page in the web UI) shows whether the prep command ran and
   what exit code it returned.
@@ -363,8 +371,8 @@ virtual display is gone and the normal monitors come back.
   or let the script add it again.
 - **Stream shows the wrong screen:** clear Sunshine's `output_name` (capture display) so it captures
   the primary display, and keep `dd_configuration_option` disabled.
-- **Text is tiny or huge on the iPad:** look for `Scale for ...` and `Set \\.\DISPLAYn scale` in the
-  log. Change the percentage for your iPad's resolution in `scaling.json` (see
+- **Text is tiny or huge on the client:** look for `Scale for ...` and `Set \\.\DISPLAYn scale` in the
+  log. Add your client's resolution with the percentage you want to `scaling.json` (see
   [Display scaling](#display-scaling)). If the log shows `Could not set display scaling`, the
   undocumented API failed on your Windows build. Set the scale by hand in
   **Settings > System > Display** while streaming and add `-NoScaling` to the do command.

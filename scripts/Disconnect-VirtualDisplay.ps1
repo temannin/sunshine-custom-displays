@@ -103,8 +103,8 @@ function Remove-VirtualDisplay {
 }
 
 Write-VddLog '===== Disconnect-VirtualDisplay start ====='
-Write-VddLog ("User={0}\{1} Admin={2} PS={3} SUNSHINE_APP_NAME={4} SUNSHINE_CLIENT_NAME={5}" -f
-    $env:USERDOMAIN, $env:USERNAME, (Test-VddAdmin), $PSVersionTable.PSVersion, $env:SUNSHINE_APP_NAME, $env:SUNSHINE_CLIENT_NAME)
+Write-VddLog ("User={0}\{1} Admin={2} PS={3}" -f $env:USERDOMAIN, $env:USERNAME, (Test-VddAdmin), $PSVersionTable.PSVersion)
+try { Write-VddSunshineEnvironment } catch { Write-VddLog "Could not log the Sunshine environment: $($_.Exception.Message)" 'WARN' }
 try { Write-VddDesktopAccess } catch { Write-VddLog "Could not check desktop access: $($_.Exception.Message)" 'WARN' }
 
 try {
