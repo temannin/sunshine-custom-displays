@@ -131,18 +131,24 @@ function Wait-VirtualDisplay {
 function Invoke-Rollback {
     param($State)
     Write-VddLog 'Rolling back to the saved display setup' 'WARN'
+    # Turn the driver off first (if it was off before), so the layout below is applied to the
+    # physical displays only.
+    $dropVirtual = $false
+    try {
+        if ($State -and -not $State.DeviceWasEnabled) {
+            $dropVirtual = $true
+            if (Test-VddDeviceEnabled -InstanceId $State.DeviceInstanceId) {
+                Disable-VddDevice -InstanceId $State.DeviceInstanceId
+                Start-Sleep -Seconds 1
+            }
+        }
+    } catch { Write-VddLog "Could not disable the virtual display device: $_" 'ERROR' }
     $restored = $false
     try {
         if ($State -and $State.Layout) {
-            $restored = Restore-VddDisplayConfig -Snapshot (ConvertFrom-VddSnapshotRecord $State.Layout)
+            $restored = Restore-VddSavedLayout -State $State -MonitorIdPattern $MonitorIdPattern -DropVirtual:$dropVirtual
         }
     } catch { Write-VddLog "Layout restore failed: $_" 'ERROR' }
-    try {
-        if ($State -and -not $State.DeviceWasEnabled -and (Test-VddDeviceEnabled -InstanceId $State.DeviceInstanceId)) {
-            Disable-VddDevice -InstanceId $State.DeviceInstanceId
-            Start-Sleep -Seconds 1
-        }
-    } catch { Write-VddLog "Could not disable the virtual display device: $_" 'ERROR' }
     if (-not $restored) {
         try { [void](Restore-VddDisplayDatabase) } catch { Write-VddLog "Database restore failed: $_" 'ERROR' }
     }
@@ -152,6 +158,7 @@ function Invoke-Rollback {
 Write-VddLog '===== Connect-VirtualDisplay start ====='
 Write-VddLog ("User={0}\{1} Admin={2} PS={3} SUNSHINE_CLIENT_WIDTH={4} SUNSHINE_CLIENT_HEIGHT={5} SUNSHINE_CLIENT_FPS={6}" -f
     $env:USERDOMAIN, $env:USERNAME, (Test-VddAdmin), $PSVersionTable.PSVersion, $env:SUNSHINE_CLIENT_WIDTH, $env:SUNSHINE_CLIENT_HEIGHT, $env:SUNSHINE_CLIENT_FPS)
+try { Write-VddDesktopAccess } catch { Write-VddLog "Could not check desktop access: $($_.Exception.Message)" 'WARN' }
 
 $state = $null
 $changesStarted = $false
@@ -185,6 +192,9 @@ try {
             DeviceInstanceId = $device.InstanceId
             DeviceWasEnabled = ($device.Status -eq 'OK')
             Layout           = (ConvertTo-VddSnapshotRecord $snapshot)
+            # Monitor device paths of the saved paths, so the layout can be matched to the
+            # monitors again after adapter IDs change (driver restart, reboot).
+            LayoutTargets    = @(Get-VddSnapshotTargets -Snapshot $snapshot)
             Displays         = @(Get-VddDisplays | Where-Object { $_.Attached } | ForEach-Object { Format-VddDisplay $_ })
             Applied          = $false
         }

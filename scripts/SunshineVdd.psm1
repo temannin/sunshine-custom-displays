@@ -278,6 +278,7 @@ namespace SunshineVdd
         public const uint SDC_TOPOLOGY_EXTEND = 0x4;
         public const uint SDC_USE_DATABASE_CURRENT = 0xF;
         public const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x20;
+        public const uint SDC_VALIDATE = 0x40;
         public const uint SDC_APPLY = 0x80;
         public const uint SDC_SAVE_TO_DATABASE = 0x200;
         public const uint SDC_ALLOW_CHANGES = 0x400;
@@ -370,6 +371,77 @@ namespace SunshineVdd
             return packet;
         }
 
+        // Adapter LUID (LowPart + HighPart as one little-endian 64-bit value) and ID of a path's target.
+        public static long GetTargetAdapterLuid(DisplayConfigSnapshot s, int pathIndex)
+        {
+            return BitConverter.ToInt64(s.Paths, pathIndex * PathSize + 20);
+        }
+
+        public static uint GetTargetId(DisplayConfigSnapshot s, int pathIndex)
+        {
+            return BitConverter.ToUInt32(s.Paths, pathIndex * PathSize + 28);
+        }
+
+        // targetInfo.targetAvailable: a monitor is connected to the target.
+        public static bool IsTargetAvailable(DisplayConfigSnapshot s, int pathIndex)
+        {
+            return BitConverter.ToInt32(s.Paths, pathIndex * PathSize + 60) != 0;
+        }
+
+        // Builds a snapshot from the paths at `indices`, moving path k's target to adapter
+        // newLuids[k] and target newTargetIds[k]. The path's source and its mode entries move with
+        // it when they were on the target's old adapter. Mode entries are copied once each and
+        // re-indexed; entries used only by left-out paths are dropped, so the result never refers
+        // to an adapter that no longer exists.
+        public static DisplayConfigSnapshot Remap(DisplayConfigSnapshot s, int[] indices, long[] newLuids, uint[] newTargetIds)
+        {
+            List<byte[]> paths = new List<byte[]>();
+            List<byte[]> modes = new List<byte[]>();
+            Dictionary<uint, int> modeMap = new Dictionary<uint, int>();
+            for (int k = 0; k < indices.Length; k++)
+            {
+                byte[] path = new byte[PathSize];
+                Array.Copy(s.Paths, indices[k] * PathSize, path, 0, PathSize);
+                long oldLuid = BitConverter.ToInt64(path, 20);
+                if (BitConverter.ToInt64(path, 0) == oldLuid) BitConverter.GetBytes(newLuids[k]).CopyTo(path, 0);
+                BitConverter.GetBytes(newLuids[k]).CopyTo(path, 20);
+                BitConverter.GetBytes(newTargetIds[k]).CopyTo(path, 28);
+                RemapMode(s, path, 12, oldLuid, newLuids[k], false, 0, modes, modeMap);
+                RemapMode(s, path, 32, oldLuid, newLuids[k], true, newTargetIds[k], modes, modeMap);
+                paths.Add(path);
+            }
+            DisplayConfigSnapshot r = new DisplayConfigSnapshot();
+            r.PathCount = (uint)paths.Count;
+            r.ModeCount = (uint)modes.Count;
+            r.Paths = new byte[paths.Count * PathSize];
+            r.Modes = new byte[modes.Count * ModeSize];
+            for (int i = 0; i < paths.Count; i++) Array.Copy(paths[i], 0, r.Paths, i * PathSize, PathSize);
+            for (int i = 0; i < modes.Count; i++) Array.Copy(modes[i], 0, r.Modes, i * ModeSize, ModeSize);
+            return r;
+        }
+
+        static void RemapMode(DisplayConfigSnapshot s, byte[] path, int idxOffset, long oldLuid, long newLuid, bool setId, uint newId, List<byte[]> modes, Dictionary<uint, int> modeMap)
+        {
+            uint idx = BitConverter.ToUInt32(path, idxOffset);
+            if (idx == MODE_IDX_INVALID || idx >= s.ModeCount)
+            {
+                BitConverter.GetBytes(MODE_IDX_INVALID).CopyTo(path, idxOffset);
+                return;
+            }
+            int newIdx;
+            if (!modeMap.TryGetValue(idx, out newIdx))
+            {
+                byte[] m = new byte[ModeSize];
+                Array.Copy(s.Modes, (int)idx * ModeSize, m, 0, ModeSize);
+                if (BitConverter.ToInt64(m, 8) == oldLuid) BitConverter.GetBytes(newLuid).CopyTo(m, 8);
+                if (setId) BitConverter.GetBytes(newId).CopyTo(m, 4);
+                newIdx = modes.Count;
+                modes.Add(m);
+                modeMap[idx] = newIdx;
+            }
+            BitConverter.GetBytes((uint)newIdx).CopyTo(path, idxOffset);
+        }
+
         public static bool IsPathActive(DisplayConfigSnapshot s, int pathIndex)
         {
             uint flags = BitConverter.ToUInt32(s.Paths, pathIndex * PathSize + 68);
@@ -454,6 +526,52 @@ namespace SunshineVdd
             if (BitConverter.ToUInt32(s.Modes, m) != 1) return; // DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
             BitConverter.GetBytes(x).CopyTo(s.Modes, m + 28);
             BitConverter.GetBytes(y).CopyTo(s.Modes, m + 32);
+        }
+    }
+
+    // Names the desktop this process runs on and the desktop that receives input. SetDisplayConfig
+    // fails with ERROR_ACCESS_DENIED when the caller cannot reach the input desktop (for example
+    // while the lock screen or a UAC prompt is showing).
+    public static class Desk
+    {
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool CloseDesktop(IntPtr hDesktop);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern IntPtr GetThreadDesktop(uint dwThreadId);
+
+        [DllImport("kernel32.dll")]
+        static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+
+        static string Name(IntPtr h)
+        {
+            StringBuilder sb = new StringBuilder(256);
+            int needed;
+            if (GetUserObjectInformation(h, 2, sb, sb.Capacity * 2, out needed)) return sb.ToString(); // UOI_NAME
+            return "? (error " + Marshal.GetLastWin32Error() + ")";
+        }
+
+        public static string Describe()
+        {
+            string own = Name(GetThreadDesktop(GetCurrentThreadId()));
+            IntPtr h = OpenInputDesktop(0, false, 0x0001); // DESKTOP_READOBJECTS
+            string input;
+            if (h == IntPtr.Zero)
+            {
+                input = "not accessible (error " + Marshal.GetLastWin32Error() + ")";
+            }
+            else
+            {
+                input = Name(h);
+                CloseDesktop(h);
+            }
+            return "own desktop=" + own + ", input desktop=" + input;
         }
     }
 }
@@ -743,29 +861,175 @@ function ConvertFrom-VddSnapshotRecord {
     return $s
 }
 
-# Restores a saved CCD snapshot and records it in the Windows display database.
-function Restore-VddDisplayConfig {
+# Explains the Win32 errors SetDisplayConfig returns in practice.
+function Get-VddWin32ErrorText {
+    param([int]$Code)
+    switch ($Code) {
+        5 { 'ERROR_ACCESS_DENIED: this process cannot reach the input desktop, e.g. while the lock screen or a UAC prompt is showing' }
+        31 { 'ERROR_GEN_FAILURE' }
+        87 { 'ERROR_INVALID_PARAMETER: the layout refers to an adapter or display that no longer exists' }
+        1610 { 'ERROR_BAD_CONFIGURATION' }
+        default { "Win32 error $Code" }
+    }
+}
+
+# Logs the session, the desktops this process can see, and whether Windows lets it change the
+# display configuration (the same check Sunshine's display code uses before applying a layout).
+function Write-VddDesktopAccess {
+    $desk = '?'
+    try { $desk = [SunshineVdd.Desk]::Describe() } catch { $desk = "unknown ($($_.Exception.Message))" }
+    $r = [SunshineVdd.Ccd]::ApplyTopology([SunshineVdd.Ccd]::SDC_VALIDATE -bor [SunshineVdd.Ccd]::SDC_USE_DATABASE_CURRENT)
+    $access = 'available'
+    if ($r -ne 0) { $access = "unavailable ($r, $(Get-VddWin32ErrorText $r))" }
+    Write-VddLog ("Session {0}, {1}; display configuration API {2}" -f [Diagnostics.Process]::GetCurrentProcess().SessionId, $desk, $access)
+}
+
+# Runs a SetDisplayConfig call. ERROR_ACCESS_DENIED means this process can't reach the input
+# desktop right now, which normally clears on its own (Sunshine's own display code retries it
+# too), so that error is retried for up to $AccessWaitSeconds. Returns the last Win32 error code.
+function Invoke-VddSetDisplayConfig {
+    param([Parameter(Mandatory)][string]$What, [Parameter(Mandatory)][scriptblock]$Call, [int]$AccessWaitSeconds = 0)
+    $deadline = (Get-Date).AddSeconds($AccessWaitSeconds)
+    $waited = $false
+    while ($true) {
+        $code = [int](& $Call)
+        if ($code -ne 5 -or (Get-Date) -ge $deadline) {
+            if ($waited -and $code -eq 0) { Write-VddLog "SetDisplayConfig($What) succeeded after waiting for desktop access" }
+            return $code
+        }
+        if (-not $waited) {
+            Write-VddLog "SetDisplayConfig($What) returned $(Get-VddWin32ErrorText 5); retrying for up to $AccessWaitSeconds seconds" 'WARN'
+            Write-VddDesktopAccess
+            $waited = $true
+        }
+        Start-Sleep -Seconds 2
+    }
+}
+
+# Monitor device paths (stable across driver restarts and reboots, unlike adapter LUIDs) of every
+# path in a snapshot, in path order. An entry is '' when its adapter no longer exists.
+function Get-VddSnapshotTargets {
     param([Parameter(Mandatory)]$Snapshot)
-    $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor
-    [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
-    $r = [SunshineVdd.Ccd]::Apply($Snapshot, $flags)
-    if ($r -ne 0) {
-        Write-VddLog "SetDisplayConfig(saved layout) failed with Win32 error $r" 'WARN'
+    $targets = @()
+    for ($i = 0; $i -lt $Snapshot.PathCount; $i++) { $targets += [string][SunshineVdd.Ccd]::GetTargetDevicePath($Snapshot, $i) }
+    return $targets
+}
+
+# Every connected monitor, keyed by device path, with its current adapter LUID and target ID.
+function Get-VddConnectedTargets {
+    $all = [SunshineVdd.Ccd]::Query($false)
+    $map = @{}
+    for ($i = 0; $i -lt $all.PathCount; $i++) {
+        if (-not [SunshineVdd.Ccd]::IsTargetAvailable($all, $i)) { continue }
+        $path = [SunshineVdd.Ccd]::GetTargetDevicePath($all, $i)
+        if (-not $path -or $map.ContainsKey($path)) { continue }
+        $map[$path] = [pscustomobject]@{
+            Luid     = [SunshineVdd.Ccd]::GetTargetAdapterLuid($all, $i)
+            TargetId = [SunshineVdd.Ccd]::GetTargetId($all, $i)
+            Name     = [SunshineVdd.Ccd]::GetTargetFriendlyName($all, $i)
+        }
+    }
+    return $map
+}
+
+# Device path of the monitor at desktop position (0,0), i.e. the primary display, in a snapshot.
+# $Targets supplies device paths recorded earlier; missing entries are looked up now.
+function Get-VddSnapshotPrimaryTarget {
+    param([Parameter(Mandatory)]$Snapshot, [string[]]$Targets = @())
+    for ($i = 0; $i -lt $Snapshot.PathCount; $i++) {
+        if (-not [SunshineVdd.Ccd]::IsPathActive($Snapshot, $i)) { continue }
+        $x = 0; $y = 0
+        if ([SunshineVdd.Ccd]::GetSourcePosition($Snapshot, $i, [ref]$x, [ref]$y) -and $x -eq 0 -and $y -eq 0) {
+            if ($i -lt $Targets.Count -and $Targets[$i]) { return $Targets[$i] }
+            return [string][SunshineVdd.Ccd]::GetTargetDevicePath($Snapshot, $i)
+        }
+    }
+    return ''
+}
+
+# Device path of the current primary display, or '' if none is found.
+function Get-VddPrimaryTarget {
+    return (Get-VddSnapshotPrimaryTarget -Snapshot ([SunshineVdd.Ccd]::Query($true)))
+}
+
+# Applies the layout saved in $State to the monitors that are connected now and records it in
+# the Windows display database. Adapter LUIDs and target IDs change when a display driver restarts
+# (the connect script restarts the virtual display driver to add a mode) and after a reboot, which
+# makes the raw snapshot fail with ERROR_INVALID_PARAMETER. So each saved path is matched to a
+# connected monitor by its device path and moved to that monitor's current adapter and target.
+# Saved paths whose monitor is gone are left out, and so are the virtual display's paths when
+# $DropVirtual is set. Returns $true when the layout was applied.
+function Restore-VddSavedLayout {
+    param(
+        [Parameter(Mandatory)]$State,
+        [string]$MonitorIdPattern,
+        [switch]$DropVirtual,
+        [int]$AccessWaitSeconds = 0
+    )
+    $saved = ConvertFrom-VddSnapshotRecord $State.Layout
+    $recorded = @()
+    if ($State.PSObject.Properties['LayoutTargets'] -and $State.LayoutTargets) { $recorded = @($State.LayoutTargets) }
+    if ($recorded.Count -eq 0) { Write-VddLog 'Saved state has no recorded monitor paths (older version); identifying saved paths through their saved adapters' }
+    $connected = Get-VddConnectedTargets
+    $indices = New-Object 'System.Collections.Generic.List[int]'
+    $luids = New-Object 'System.Collections.Generic.List[long]'
+    $ids = New-Object 'System.Collections.Generic.List[uint32]'
+    for ($i = 0; $i -lt $saved.PathCount; $i++) {
+        if (-not [SunshineVdd.Ccd]::IsPathActive($saved, $i)) { continue }
+        $device = ''
+        if ($i -lt $recorded.Count -and $recorded[$i]) { $device = [string]$recorded[$i] }
+        if (-not $device) { $device = [string][SunshineVdd.Ccd]::GetTargetDevicePath($saved, $i) }
+        if (-not $device) {
+            Write-VddLog "Saved path ${i}: its adapter no longer exists and no monitor path was recorded; leaving it out" 'WARN'
+            continue
+        }
+        if ($DropVirtual -and $MonitorIdPattern -and ($device -like "*$MonitorIdPattern*")) {
+            Write-VddLog "Saved path ${i} ($device) is the virtual display; leaving it out"
+            continue
+        }
+        if (-not $connected.ContainsKey($device)) {
+            Write-VddLog "Saved path ${i} ($device): monitor is not connected now; leaving it out" 'WARN'
+            continue
+        }
+        $now = $connected[$device]
+        $oldLuid = [SunshineVdd.Ccd]::GetTargetAdapterLuid($saved, $i)
+        $oldId = [SunshineVdd.Ccd]::GetTargetId($saved, $i)
+        if ($oldLuid -ne $now.Luid -or $oldId -ne $now.TargetId) {
+            Write-VddLog ("Saved path {0} ({1}): adapter {2:X}/target {3} is now {4:X}/{5}; remapping" -f $i, $now.Name, $oldLuid, $oldId, $now.Luid, $now.TargetId)
+        } else {
+            Write-VddLog "Saved path ${i} ($($now.Name)): adapter and target unchanged"
+        }
+        $indices.Add($i); $luids.Add([long]$now.Luid); $ids.Add([uint32]$now.TargetId)
+    }
+    if ($indices.Count -eq 0) {
+        Write-VddLog 'No saved display path matches a connected monitor; the saved layout cannot be applied' 'WARN'
         return $false
     }
-    Write-VddLog 'Restored saved display layout'
+    $layout = [SunshineVdd.Ccd]::Remap($saved, $indices.ToArray(), $luids.ToArray(), $ids.ToArray())
+    $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor
+    [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
+    $call = { [SunshineVdd.Ccd]::Apply($layout, $flags) }.GetNewClosure()
+    $r = Invoke-VddSetDisplayConfig -What 'saved layout' -Call $call -AccessWaitSeconds $AccessWaitSeconds
+    if ($r -ne 0) {
+        Write-VddLog "SetDisplayConfig(saved layout, $($indices.Count) paths) failed: $(Get-VddWin32ErrorText $r)" 'WARN'
+        return $false
+    }
+    Write-VddLog "Restored saved display layout ($($indices.Count) of $($saved.PathCount) saved paths)"
     return $true
 }
 
-# Asks Windows to apply the last layout it remembers for the displays that are connected now.
+# Asks Windows to apply the last layout it remembers for the displays that are connected now,
+# falling back to extending the desktop over all of them. Returns $true on success.
 function Restore-VddDisplayDatabase {
-    $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_DATABASE_CURRENT
-    $r = [SunshineVdd.Ccd]::ApplyTopology($flags)
+    param([int]$AccessWaitSeconds = 0)
+    $database = { [SunshineVdd.Ccd]::ApplyTopology([SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_DATABASE_CURRENT) }
+    $r = Invoke-VddSetDisplayConfig -What 'database current' -Call $database -AccessWaitSeconds $AccessWaitSeconds
     if ($r -ne 0) {
-        Write-VddLog "SetDisplayConfig(database current) failed with Win32 error $r; trying extend topology" 'WARN'
-        $r = [SunshineVdd.Ccd]::ApplyTopology([SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_TOPOLOGY_EXTEND)
+        Write-VddLog "SetDisplayConfig(database current) failed: $(Get-VddWin32ErrorText $r); trying extend topology" 'WARN'
+        $extend = { [SunshineVdd.Ccd]::ApplyTopology([SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_TOPOLOGY_EXTEND) }
+        $r = Invoke-VddSetDisplayConfig -What 'extend' -Call $extend -AccessWaitSeconds $AccessWaitSeconds
         if ($r -ne 0) {
-            Write-VddLog "SetDisplayConfig(extend) failed with Win32 error $r" 'ERROR'
+            Write-VddLog "SetDisplayConfig(extend) failed: $(Get-VddWin32ErrorText $r)" 'ERROR'
             return $false
         }
     }
