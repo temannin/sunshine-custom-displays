@@ -10,8 +10,9 @@
        paths are matched to the connected monitors by device path, because adapter IDs change
        when the driver restarts or the PC reboots.
     4. If that fails, asks Windows to apply the layout it remembers for the connected displays.
-    5. Checks that no virtual display is left on the desktop and that the saved primary display is
-       primary again.
+    5. Checks that no virtual display is left on the desktop, that the saved primary display is
+       primary again, and that every monitor the connect script turned off
+       (-DisablePhysicalDisplays, -KeepOnePhysicalDisplay) and that is still connected is back on.
     Any failure exits with code 1 and keeps the saved state for a retry.
 
     Sunshine runs this only when the app session ends (Quit in Moonlight, closing the app in the
@@ -216,6 +217,22 @@ try {
         $currentPrimary = Get-VddPrimaryTarget
         if ($connected.ContainsKey($savedPrimary) -and $currentPrimary -ne $savedPrimary) {
             $failures += "the primary display is '$currentPrimary', expected '$savedPrimary'"
+        }
+    }
+    if ($state.PSObject.Properties['DeactivatedTargets'] -and $state.DeactivatedTargets) {
+        $connected = Get-VddConnectedTargets
+        $activeNow = @(Get-VddSnapshotTargets -Snapshot ([SunshineVdd.Ccd]::Query($true)))
+        foreach ($t in @($state.DeactivatedTargets | ForEach-Object { [string]$_ })) {
+            if ($MonitorIdPattern -and $t -like "*$MonitorIdPattern*") { continue }
+            if ($savedTargets.Count -gt 0 -and $savedTargets -notcontains $t) {
+                Write-VddLog "Monitor turned off for the stream is not in the saved layout; not checking it: $t" 'WARN'
+            } elseif (-not $connected.ContainsKey($t)) {
+                Write-VddLog "Monitor turned off for the stream is no longer connected: $t" 'WARN'
+            } elseif ($activeNow -notcontains $t) {
+                $failures += "monitor $($connected[$t].Name) ($t), turned off for the stream, is still off"
+            } else {
+                Write-VddLog "Monitor turned off for the stream is back on: $($connected[$t].Name)"
+            }
         }
     }
     Write-VddLog ("Step 5: saved layout restored: {0}; Windows layout applied: {1}; problems: {2}" -f $restored, $databaseApplied, $failures.Count)

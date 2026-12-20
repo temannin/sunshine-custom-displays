@@ -9,7 +9,8 @@
       2. adds WIDTHxHEIGHT@FPS to the Virtual Display Driver's vdd_settings.xml if it is missing,
       3. enables the driver's device (restarting it when the settings file changed),
       4. sets the virtual display to the requested mode and makes it the primary display,
-      5. optionally deactivates every other display (-DisablePhysicalDisplays),
+      5. optionally deactivates every other display (-DisablePhysicalDisplays), or every physical
+         display but one (-KeepOnePhysicalDisplay),
       6. sets the virtual display's Windows scaling for the client resolution (see scaling.json).
     If any step fails, the saved layout is restored and the driver is put back the way it was, so the
     physical display stays usable. A scaling failure is only logged; it never stops the stream.
@@ -34,6 +35,14 @@ param(
     [double]$RefreshRate,
     # Deactivate every display except the virtual one while streaming.
     [switch]$DisablePhysicalDisplays,
+    # Keep exactly one physical display on while streaming (the least demanding one: lowest
+    # width x height x refresh rate) and deactivate the others. Cannot be combined with
+    # -DisablePhysicalDisplays.
+    [switch]$KeepOnePhysicalDisplay,
+    # The physical display to keep (implies -KeepOnePhysicalDisplay): its monitor ID such as
+    # DELA0A3, its monitor device path, its friendly name, or its \\.\DISPLAYn name; wildcards work.
+    # Falls back to the least demanding display when no active display matches.
+    [string]$PhysicalDisplayToKeep,
     # Path to vdd_settings.xml. Default: HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH, else C:\VirtualDisplayDriver.
     [string]$VddSettingsPath,
     # Hardware IDs that identify the driver's device in Device Manager.
@@ -128,6 +137,17 @@ function Wait-VirtualDisplay {
     }
 }
 
+# Records the monitors this run deactivated in the state file, so the undo can check that each of
+# them came back. Keeps those recorded by an earlier session whose undo did not run.
+function Add-DeactivatedTargets {
+    param($State, [string[]]$Targets)
+    $all = @()
+    if ($State.PSObject.Properties['DeactivatedTargets'] -and $State.DeactivatedTargets) { $all = @($State.DeactivatedTargets | ForEach-Object { [string]$_ }) }
+    foreach ($t in $Targets) { if ($t -and ($all -notcontains $t)) { $all += $t } }
+    $State | Add-Member -NotePropertyName DeactivatedTargets -NotePropertyValue $all -Force
+    Write-VddState -StateDirectory $StateDirectory -State $State
+}
+
 function Invoke-Rollback {
     param($State)
     Write-VddLog 'Rolling back to the saved display setup' 'WARN'
@@ -168,6 +188,16 @@ try {
     $fps = [double](Read-ClientValue 'SUNSHINE_CLIENT_FPS' $RefreshRate)
     $hz = [int][math]::Round($fps)
     Write-VddLog "Requested mode: ${w}x${h}@${fps}"
+
+    if ($PhysicalDisplayToKeep) { $KeepOnePhysicalDisplay = $true }
+    if ($DisablePhysicalDisplays -and $KeepOnePhysicalDisplay) {
+        throw '-DisablePhysicalDisplays and -KeepOnePhysicalDisplay/-PhysicalDisplayToKeep cannot be combined: choose all physical displays off, or exactly one kept on'
+    }
+    if ($KeepOnePhysicalDisplay) {
+        $keepText = 'the least demanding one'
+        if ($PhysicalDisplayToKeep) { $keepText = "'$PhysicalDisplayToKeep'" }
+        Write-VddLog "Keeping one physical display on while streaming: $keepText"
+    }
 
     if (-not (Test-VddAdmin)) {
         throw 'Administrator rights are required (enable "elevated" on the Sunshine prep command)'
@@ -235,9 +265,31 @@ try {
         Write-VddLog "Made $($vdd.DeviceName) the primary display"
     }
 
+    $keptPhysical = $null
     if ($DisablePhysicalDisplays) {
-        Disable-VddOtherDisplays -KeepGdiName $vdd.DeviceName
+        $off = @(Disable-VddOtherDisplays -KeepGdiName $vdd.DeviceName)
+        Add-DeactivatedTargets -State $state -Targets $off
         Write-VddLog 'Deactivated the other displays'
+    } elseif ($KeepOnePhysicalDisplay) {
+        $keptPhysical = Select-VddPhysicalDisplayToKeep -VirtualGdiName $vdd.DeviceName -MonitorIdPattern $MonitorIdPattern -Preferred $PhysicalDisplayToKeep
+        if (-not $keptPhysical) {
+            Write-VddLog 'No physical display is active; nothing to keep or deactivate' 'WARN'
+        } else {
+            # Put the kept display right next to the virtual one (which is primary at (0,0)), on the
+            # side it was on, top edges aligned, so the mouse can always reach it. Its mode is not
+            # touched.
+            # Positions are relative to the virtual display, which Disable-VddOtherDisplays puts at (0,0).
+            $vddNow = @(Get-VddDisplays | Where-Object { $_.DeviceName -eq $vdd.DeviceName })[0]
+            $keepY = 0
+            if (($keptPhysical.X - $vddNow.X + $keptPhysical.Width / 2) -lt ($vddNow.Width / 2)) {
+                $keepX = -$keptPhysical.Width
+            } else {
+                $keepX = $vddNow.Width
+            }
+            $off = @(Disable-VddOtherDisplays -KeepGdiName $vdd.DeviceName -KeepTarget $keptPhysical.Target -KeepX $keepX -KeepY $keepY)
+            Add-DeactivatedTargets -State $state -Targets $off
+            Write-VddLog "Kept $($keptPhysical.MonitorId) ($($keptPhysical.Name)) on next to the virtual display; deactivated $($off.Count) other display(s)"
+        }
     }
 
     Start-Sleep -Milliseconds 500
@@ -248,6 +300,9 @@ try {
     }
     if ($final.Width -ne $w -or $final.Height -ne $h) {
         Write-VddLog "Virtual display reports $($final.Width)x$($final.Height), expected ${w}x${h}" 'WARN'
+    }
+    if ($keptPhysical -and -not (@(Get-VddDisplays | Where-Object { $_.Attached -and $_.DeviceName -eq $keptPhysical.GdiName }).Count)) {
+        Write-VddLog "The kept physical display $($keptPhysical.MonitorId) ($($keptPhysical.GdiName)) is not on the desktop" 'WARN'
     }
 
     # Scaling is best effort: it uses an undocumented Windows API, so a failure is logged and the
