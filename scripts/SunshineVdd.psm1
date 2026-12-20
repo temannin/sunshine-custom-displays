@@ -624,6 +624,16 @@ function Test-VddDeviceEnabled {
     return ($dev.Status -eq 'OK')
 }
 
+# Describes a device's PnP state for the log, e.g. "status=Error problem=22" (22 = disabled,
+# 14 = needs a restart).
+function Get-VddDeviceStatusText {
+    param([Parameter(Mandatory)][string]$InstanceId)
+    $dev = Get-PnpDevice -InstanceId $InstanceId -ErrorAction Stop
+    $text = "status=$($dev.Status)"
+    if ($dev.PSObject.Properties['ConfigManagerErrorCode']) { $text += " problem=$($dev.ConfigManagerErrorCode)" }
+    return $text
+}
+
 function Enable-VddDevice {
     param([Parameter(Mandatory)][string]$InstanceId)
     Write-VddLog "Enabling device $InstanceId"
@@ -658,6 +668,51 @@ function Test-VddIsVirtualDisplay {
     if ($AdapterNames -contains $Display.AdapterString) { return $true }
     if ($MonitorIdPattern -and $Display.MonitorIds -and ($Display.MonitorIds -like "*$MonitorIdPattern*")) { return $true }
     return $false
+}
+
+# Returns the virtual displays that are attached to the desktop.
+function Get-VddAttachedVirtualDisplays {
+    param([string[]]$AdapterNames, [string]$MonitorIdPattern)
+    return @(Get-VddDisplays | Where-Object { $_.Attached -and (Test-VddIsVirtualDisplay $_ $AdapterNames $MonitorIdPattern) })
+}
+
+# Waits until no virtual display is attached to the desktop. Returns $true when none is left.
+function Wait-VddVirtualDisplayGone {
+    param([string[]]$AdapterNames, [string]$MonitorIdPattern, [int]$TimeoutSeconds = 10)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        if (@(Get-VddAttachedVirtualDisplays $AdapterNames $MonitorIdPattern).Count -eq 0) { return $true }
+        if ((Get-Date) -ge $deadline) { return $false }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+# Deactivates the active display paths of the virtual display, leaving the other displays alone.
+# Fallback for when the driver's device cannot be disabled. Returns the number of paths deactivated.
+function Disable-VddVirtualDisplayPaths {
+    param([string[]]$AdapterNames, [string]$MonitorIdPattern)
+    $virtualNames = @(Get-VddAttachedVirtualDisplays $AdapterNames $MonitorIdPattern | ForEach-Object { $_.DeviceName })
+    if ($virtualNames.Count -eq 0) { return 0 }
+    $s = [SunshineVdd.Ccd]::Query($true)
+    $deactivated = 0
+    $kept = 0
+    for ($i = 0; $i -lt $s.PathCount; $i++) {
+        if (-not [SunshineVdd.Ccd]::IsPathActive($s, $i)) { continue }
+        $gdi = [SunshineVdd.Ccd]::GetSourceGdiName($s, $i)
+        if ($virtualNames -contains $gdi) {
+            [SunshineVdd.Ccd]::DeactivatePath($s, $i)
+            $deactivated++
+            Write-VddLog "Deactivating virtual display path $gdi"
+        } else {
+            $kept++
+        }
+    }
+    if ($deactivated -eq 0) { return 0 }
+    if ($kept -eq 0) { throw 'The virtual display is the only active display; refusing to deactivate it' }
+    $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
+    $r = [SunshineVdd.Ccd]::Apply($s, $flags)
+    if ($r -ne 0) { throw "SetDisplayConfig(deactivate virtual display) failed with Win32 error $r" }
+    return $deactivated
 }
 
 function Write-VddDisplayList {
