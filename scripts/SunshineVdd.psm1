@@ -218,10 +218,14 @@ namespace SunshineVdd
             return Native.ChangeDisplaySettingsEx(deviceName, ref m, IntPtr.Zero, flags, IntPtr.Zero);
         }
 
-        // Makes deviceName the primary display by moving it to (0,0) and shifting every other
-        // attached display by the same offset, then applying all changes at once.
+        // Describes the call that SetPrimary last ran, for logging when it fails.
+        public static string LastStep = "";
+
+        // Legacy fallback: makes deviceName the primary display by moving it to (0,0) and shifting
+        // every other attached display by the same offset, then applying all changes at once.
         public static int SetPrimary(string deviceName)
         {
+            LastStep = "read current settings of " + deviceName;
             DEVMODE target = NewDevMode();
             if (!Native.EnumDisplaySettingsEx(deviceName, ENUM_CURRENT_SETTINGS, ref target, 0)) return -100;
             int ox = target.dmPositionX;
@@ -236,6 +240,7 @@ namespace SunshineVdd
                 m.dmFields = DM_POSITION;
                 m.dmPositionX = m.dmPositionX - ox;
                 m.dmPositionY = m.dmPositionY - oy;
+                LastStep = "move " + d.DeviceName + " to (" + m.dmPositionX + "," + m.dmPositionY + ")";
                 r = Native.ChangeDisplaySettingsEx(d.DeviceName, ref m, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
                 if (r != 0) return r;
             }
@@ -243,8 +248,10 @@ namespace SunshineVdd
             target.dmFields = DM_POSITION;
             target.dmPositionX = 0;
             target.dmPositionY = 0;
+            LastStep = "set " + deviceName + " as primary at (0,0)";
             r = Native.ChangeDisplaySettingsEx(deviceName, ref target, IntPtr.Zero, CDS_SET_PRIMARY | CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
             if (r != 0) return r;
+            LastStep = "apply pending changes";
             return Native.ChangeDisplaySettingsExNull(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
         }
     }
@@ -373,6 +380,35 @@ namespace SunshineVdd
             BitConverter.GetBytes(flags).CopyTo(s.Paths, p + 68);
             BitConverter.GetBytes(MODE_IDX_INVALID).CopyTo(s.Paths, p + 12); // sourceInfo.modeInfoIdx
             BitConverter.GetBytes(MODE_IDX_INVALID).CopyTo(s.Paths, p + 32); // targetInfo.modeInfoIdx
+        }
+
+        // Reads the desktop position of the source mode referenced by a path.
+        public static bool GetSourcePosition(DisplayConfigSnapshot s, int pathIndex, out int x, out int y)
+        {
+            x = 0;
+            y = 0;
+            uint idx = BitConverter.ToUInt32(s.Paths, pathIndex * PathSize + 12);
+            if (idx == MODE_IDX_INVALID || idx >= s.ModeCount) return false;
+            int m = (int)idx * ModeSize;
+            if (BitConverter.ToUInt32(s.Modes, m) != 1) return false; // DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            x = BitConverter.ToInt32(s.Modes, m + 28);
+            y = BitConverter.ToInt32(s.Modes, m + 32);
+            return true;
+        }
+
+        // Shifts every source mode (each desktop region) by (dx, dy). Windows treats the source at
+        // (0,0) as the primary display, so shifting the whole layout picks the new primary.
+        public static void OffsetSourcePositions(DisplayConfigSnapshot s, int dx, int dy)
+        {
+            for (int i = 0; i < (int)s.ModeCount; i++)
+            {
+                int m = i * ModeSize;
+                if (BitConverter.ToUInt32(s.Modes, m) != 1) continue;
+                int x = BitConverter.ToInt32(s.Modes, m + 28);
+                int y = BitConverter.ToInt32(s.Modes, m + 32);
+                BitConverter.GetBytes(x + dx).CopyTo(s.Modes, m + 28);
+                BitConverter.GetBytes(y + dy).CopyTo(s.Modes, m + 32);
+            }
         }
 
         // Moves the source mode referenced by a path to the given desktop position.
@@ -646,6 +682,41 @@ function Restore-VddDisplayDatabase {
     }
     Write-VddLog 'Applied the Windows display database layout for the connected displays'
     return $true
+}
+
+# Makes $GdiName the primary display. Windows treats the display at desktop position (0,0) as
+# primary, so this shifts the whole layout (CCD SetDisplayConfig) to put $GdiName at (0,0) and keeps
+# every display's position relative to the others. Falls back to ChangeDisplaySettingsEx.
+function Set-VddPrimaryDisplay {
+    param([Parameter(Mandatory)][string]$GdiName)
+    $s = [SunshineVdd.Ccd]::Query($true)
+    $index = -1
+    for ($i = 0; $i -lt $s.PathCount; $i++) {
+        if ([SunshineVdd.Ccd]::IsPathActive($s, $i) -and ([SunshineVdd.Ccd]::GetSourceGdiName($s, $i) -ieq $GdiName)) { $index = $i; break }
+    }
+    $ccdError = $null
+    if ($index -lt 0) {
+        $ccdError = "no active display path for $GdiName"
+    } else {
+        $x = 0; $y = 0
+        if (-not [SunshineVdd.Ccd]::GetSourcePosition($s, $index, [ref]$x, [ref]$y)) {
+            $ccdError = "could not read the desktop position of $GdiName"
+        } else {
+            Write-VddLog "Shifting the desktop layout by ($(-$x),$(-$y)) to put $GdiName at (0,0)"
+            [SunshineVdd.Ccd]::OffsetSourcePositions($s, -$x, -$y)
+            $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor
+            [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
+            $r = [SunshineVdd.Ccd]::Apply($s, $flags)
+            if ($r -eq 0) { return }
+            $ccdError = "SetDisplayConfig failed with Win32 error $r"
+        }
+    }
+    Write-VddLog "Setting the primary display through SetDisplayConfig failed ($ccdError); trying ChangeDisplaySettingsEx" 'WARN'
+    $r = [SunshineVdd.Gdi]::SetPrimary($GdiName)
+    if ($r -ne 0) {
+        throw ("Making $GdiName the primary display failed: SetDisplayConfig: $ccdError; ChangeDisplaySettingsEx: {0} at step '{1}'" -f
+            (Get-VddDispChangeText $r), [SunshineVdd.Gdi]::LastStep)
+    }
 }
 
 # Deactivates every active path except the one driving $KeepGdiName.
