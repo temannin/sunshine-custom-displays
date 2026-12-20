@@ -56,12 +56,17 @@ and `SUNSHINE_CLIENT_FPS` environment variables.
 4. Sets the virtual monitor to the requested mode (`ChangeDisplaySettingsEx`) and makes it the
    primary display, so Sunshine captures it.
 5. With `-DisablePhysicalDisplays`, turns off every other display (`SetDisplayConfig`).
+6. Sets the virtual display's Windows scaling to suit the client's resolution, for example 200% for
+   an iPad (see [Display scaling](#display-scaling)).
 
 If any step fails, the script puts the saved layout back and disables the device again if it
 was disabled before, so the physical monitor stays usable. It then exits with code 1, so Sunshine
 cancels the launch. You can use `-ContinueOnError` to stream the physical display instead.
+Scaling is the exception: if it fails, the script logs a warning and the stream goes ahead at the
+scale Windows chose.
 
-`Disconnect-VirtualDisplay.ps1` (undo) restores the saved layout and disables the device again if
+`Disconnect-VirtualDisplay.ps1` (undo) puts the virtual display's previous scale back, restores the
+saved layout, and disables the device again if
 it was disabled before the stream. If the saved layout can no longer be applied (adapter IDs change
 after a reboot), Windows applies the layout it remembers for the displays that are still connected.
 With the virtual display gone, that is your normal desktop.
@@ -69,6 +74,54 @@ With the virtual display gone, that is your normal desktop.
 The scripts use only built-in Windows APIs (`user32` display functions through `Add-Type`) and
 the built-in `PnpDevice` PowerShell module. They need no third-party tools and work in Windows
 PowerShell 5.1 and PowerShell 7.
+
+## Display scaling
+
+A high-resolution client such as an iPad (2732x2048) shows tiny text at 100% scaling. After setting
+the mode, the connect script picks a Windows scale from the client's resolution and applies it to
+the virtual display straight away. The disconnect script puts the previous scale back.
+
+The script looks for a scale in this order:
+
+1. `-Scale <percent>` on the do command line.
+2. An exact match in `resolutions` in `scaling.json`.
+3. The first entry in `rules` whose `minShortSide` is no larger than the client's shorter side
+   (the height in landscape). The script uses the shorter side, so a portrait mode gets the same
+   scale as its landscape version.
+
+The installer puts a default `scaling.json` in `C:\ProgramData\SunshineVirtualDisplay` and never
+overwrites it on later runs, so your edits survive updates:
+
+```json
+{
+    "enabled": true,
+    "resolutions": {
+        "2732x2048": 200
+    },
+    "rules": [
+        { "minShortSide": 1600, "scale": 200 },
+        { "minShortSide": 1440, "scale": 150 },
+        { "minShortSide": 1200, "scale": 125 },
+        { "minShortSide": 0, "scale": 100 }
+    ]
+}
+```
+
+- Add a line under `resolutions` (`"WIDTHxHEIGHT": percent`) to give one client its own scale.
+- Edit `rules` to change the defaults for every client. If the file is missing, the script uses
+  these same rules.
+- Set `"enabled": false`, or add `-NoScaling` to the do command, to leave scaling alone.
+
+The available steps are 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450 and 500%. Windows also
+sets a maximum for each display. The script rounds a requested scale to the nearest step it allows
+and logs any change.
+
+> **Caveat:** Windows has no documented API for setting per-monitor scaling. The script uses the
+> undocumented `DisplayConfigGetDeviceInfo`/`DisplayConfigSetDeviceInfo` info types `-3` and `-4`
+> that the Settings app uses, with the struct layout taken from the open-source
+> [SetDPI](https://github.com/imniko/SetDPI) tool. A Windows update could change or break this. If
+> the call fails, the log shows a warning and the stream starts anyway. Some apps that are already
+> open only pick up the new scale after a restart.
 
 ## Prerequisites
 
@@ -112,8 +165,8 @@ change it saves a timestamped backup as `sunshine.conf.bak-YYYYMMDD-HHMMSS` next
 
 ### Manual
 
-1. Copy `scripts\SunshineVdd.psm1`, `scripts\Connect-VirtualDisplay.ps1` and
-   `scripts\Disconnect-VirtualDisplay.ps1` into one folder, for example
+1. Copy `scripts\SunshineVdd.psm1`, `scripts\Connect-VirtualDisplay.ps1`,
+   `scripts\Disconnect-VirtualDisplay.ps1` and `scripts\scaling.json` into one folder, for example
    `C:\ProgramData\SunshineVirtualDisplay`. If you downloaded them in a browser, run
    `Get-ChildItem C:\ProgramData\SunshineVirtualDisplay | Unblock-File`.
 2. Open the Sunshine web UI (`https://localhost:47990`) and go to **Configuration > General**.
@@ -143,6 +196,9 @@ Add these parameters to the do or undo command line after the script path.
 | --- | --- | --- |
 | `-DisablePhysicalDisplays` | off | Turn off every display except the virtual one while streaming. |
 | `-ContinueOnError` | off | After a failed setup (which is rolled back), exit 0 so Sunshine streams the physical display instead of cancelling the launch. |
+| `-Scale <percent>` | from `scaling.json` | Use this scale (for example `200`) instead of the rules. |
+| `-NoScaling` | off | Leave Windows scaling alone. |
+| `-ScalingConfigPath` | `scaling.json` next to the script | Scaling rules file. |
 | `-Width`, `-Height`, `-RefreshRate` | from `SUNSHINE_CLIENT_*` | Set the mode by hand, for testing. |
 | `-VddSettingsPath` | registry `VDDPATH`, else `C:\VirtualDisplayDriver\vdd_settings.xml` | Driver settings file. |
 | `-DeviceHardwareId` | `Root\MttVDD` | How to find the driver's device. |
@@ -197,8 +253,11 @@ iPad, quit the app, and check that the normal monitors come back.
   or let the script add it again.
 - **Stream shows the wrong screen:** clear Sunshine's `output_name` (capture display) so it captures
   the primary display, and keep `dd_configuration_option` disabled.
-- **Text is tiny or huge on the iPad:** Windows picks a scale for the new monitor. Change it once in
-  **Settings > System > Display** while streaming; Windows remembers it for that monitor.
+- **Text is tiny or huge on the iPad:** look for `Scale for ...` and `Set \\.\DISPLAYn scale` in the
+  log. Change the percentage for your iPad's resolution in `scaling.json` (see
+  [Display scaling](#display-scaling)). If the log shows `Could not set display scaling`, the
+  undocumented API failed on your Windows build. Set the scale by hand in
+  **Settings > System > Display** while streaming and add `-NoScaling` to the do command.
 - **The normal layout didn't come back:** first check that the session was actually quit, because
   disconnecting without quitting leaves the app running and the undo command doesn't run. To recover
   by hand, run `Disconnect-VirtualDisplay.ps1 -DisableDriver` from an elevated PowerShell window,
@@ -217,7 +276,7 @@ This command:
 1. Restores the normal displays if a session is still recorded.
 2. Removes only this project's `global_prep_cmd` entry (after backing up `sunshine.conf`) and
    restarts Sunshine.
-3. Deletes the scripts and state, but keeps the logs.
+3. Deletes the scripts and state, but keeps the logs and your `scaling.json`.
 
 Modes added to `vdd_settings.xml` stay in place. The original file is saved next to it as
 `vdd_settings.xml.sunshine-backup`.
@@ -229,4 +288,5 @@ Modes added to `vdd_settings.xml` stay in place. The original file is saved next
 | `install.ps1` | One-line installer and uninstaller. |
 | `scripts/Connect-VirtualDisplay.ps1` | Sunshine do command. |
 | `scripts/Disconnect-VirtualDisplay.ps1` | Sunshine undo command. |
-| `scripts/SunshineVdd.psm1` | Shared helpers: Windows display API wrappers, driver settings, logging, and state. |
+| `scripts/SunshineVdd.psm1` | Shared helpers: Windows display API wrappers, driver settings, scaling, logging, and state. |
+| `scripts/scaling.json` | Default scaling rules. The installer copies it once and keeps your edits. |

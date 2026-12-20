@@ -1,0 +1,12 @@
+{
+    "enabled": true,
+    "resolutions": {
+        "2732x2048": 200
+    },
+    "rules": [
+        { "minShortSide": 1600, "scale": 200 },
+        { "minShortSide": 1440, "scale": 150 },
+        { "minShortSide": 1200, "scale": 125 },
+        { "minShortSide": 0, "scale": 100 }
+    ]
+}

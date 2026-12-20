@@ -3,10 +3,11 @@
     Sunshine "undo" prep command: restore the display layout saved by Connect-VirtualDisplay.ps1.
 
 .DESCRIPTION
-    Restores the display layout saved when the stream started, then disables the Virtual Display
-    Driver device again if it was disabled before. If the saved layout cannot be applied (for example
-    after a reboot, when adapter IDs change), Windows is asked to apply the layout it remembers for
-    the displays that are connected, which brings back the normal physical monitor setup.
+    Restores the virtual display's previous Windows scale and the display layout saved when the
+    stream started, then disables the Virtual Display Driver device again if it was disabled before.
+    If the saved layout cannot be applied (for example after a reboot, when adapter IDs change),
+    Windows is asked to apply the layout it remembers for the displays that are connected, which
+    brings back the normal physical monitor setup.
 
     Requires administrator rights (set "elevated": true on the Sunshine prep command).
 
@@ -51,6 +52,17 @@ try {
         exit 0
     }
     Write-VddLog "Saved state from $($state.CreatedAt); device $($state.DeviceInstanceId) was enabled before: $($state.DeviceWasEnabled)"
+
+    # Put the virtual display's scale back while it is still active. Best effort: the API is
+    # undocumented, so a failure is logged and the rest of the restore continues.
+    if ($state.PSObject.Properties['Scale'] -and $state.Scale -and $state.Scale.Previous) {
+        try {
+            Write-VddLog "Restoring $($state.Scale.DeviceName) scale to $($state.Scale.Previous)%"
+            [void](Set-VddDpiScale -GdiName $state.Scale.DeviceName -Percent ([int]$state.Scale.Previous))
+        } catch {
+            Write-VddLog "Could not restore display scaling: $($_.Exception.Message)" 'WARN'
+        }
+    }
 
     $restored = $false
     try {
