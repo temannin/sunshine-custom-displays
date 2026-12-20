@@ -46,12 +46,15 @@ param(
     [string]$MonitorIdPattern = 'MTT1337',
     # How long to wait for the virtual display to appear after enabling the driver.
     [int]$DisplayWaitSeconds = 20,
-    [string]$StateDirectory = (Join-Path $env:ProgramData 'SunshineVirtualDisplay\state'),
-    [string]$LogPath = (Join-Path $env:ProgramData 'SunshineVirtualDisplay\logs\sunshine-vdd.log'),
+    # Default: %ProgramData%\SunshineVirtualDisplay\state.
+    [string]$StateDirectory,
+    # Default: %ProgramData%\SunshineVirtualDisplay\logs\sunshine-vdd.log.
+    [string]$LogPath,
     # Exit 0 after a failed (rolled back) setup so Sunshine still streams the physical display.
     [switch]$ContinueOnError,
     # Scaling rules (JSON). Missing file = built-in rules. See README "Display scaling".
-    [string]$ScalingConfigPath = (Join-Path $PSScriptRoot 'scaling.json'),
+    # Default: scaling.json in the script's folder.
+    [string]$ScalingConfigPath,
     # Force this scale percentage (e.g. 200) instead of the rules.
     [int]$Scale = 0,
     # Leave Windows scaling alone.
@@ -59,7 +62,34 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Import-Module (Join-Path $PSScriptRoot 'SunshineVdd.psm1') -Force -DisableNameChecking
+
+# Defaults that depend on paths are resolved here rather than in param(): Windows PowerShell 5.1
+# leaves $PSScriptRoot empty while param() defaults are evaluated under -File, and an error there
+# would stop the script before it could log anything.
+$dataDir = $env:ProgramData
+if (-not $dataDir) { $dataDir = [Environment]::GetFolderPath('CommonApplicationData') }
+if (-not $LogPath) { $LogPath = Join-Path $dataDir 'SunshineVirtualDisplay\logs\sunshine-vdd.log' }
+try {
+    $scriptDir = $PSScriptRoot
+    if (-not $scriptDir -and $MyInvocation.MyCommand.Path) { $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
+    if (-not $scriptDir) { throw 'Could not determine the folder this script is in' }
+    if (-not $StateDirectory) { $StateDirectory = Join-Path $dataDir 'SunshineVirtualDisplay\state' }
+    if (-not $ScalingConfigPath) { $ScalingConfigPath = Join-Path $scriptDir 'scaling.json' }
+    Import-Module (Join-Path $scriptDir 'SunshineVdd.psm1') -Force -DisableNameChecking
+    Initialize-VddLog -Path $LogPath
+} catch {
+    # The module (and Write-VddLog) may not be loaded, so write the failure to the log directly.
+    $line = '{0} [ERROR] [pid {1}] Connect-VirtualDisplay could not start: {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $PID, $_
+    try {
+        $logDir = Split-Path -Parent $LogPath
+        if ($logDir -and -not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+        Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+    } catch { }
+    Write-Host $line
+    # Nothing has been changed yet, so -ContinueOnError can let Sunshine stream the physical display.
+    if ($ContinueOnError) { exit 0 }
+    exit 1
+}
 
 function Read-ClientValue {
     param([string]$Name, $Explicit)
@@ -125,7 +155,6 @@ function Invoke-Rollback {
     Write-VddDisplayList 'Displays after rollback:'
 }
 
-Initialize-VddLog -Path $LogPath
 Write-VddLog '===== Connect-VirtualDisplay start ====='
 Write-VddLog ("User={0}\{1} Admin={2} PS={3} SUNSHINE_CLIENT_WIDTH={4} SUNSHINE_CLIENT_HEIGHT={5} SUNSHINE_CLIENT_FPS={6}" -f
     $env:USERDOMAIN, $env:USERNAME, (Test-VddAdmin), $PSVersionTable.PSVersion, $env:SUNSHINE_CLIENT_WIDTH, $env:SUNSHINE_CLIENT_HEIGHT, $env:SUNSHINE_CLIENT_FPS)
