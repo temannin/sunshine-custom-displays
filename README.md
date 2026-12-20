@@ -50,8 +50,9 @@ when an app is launched and the **undo** command when that app is quit (see
 
 `Connect-VirtualDisplay.ps1` (do):
 
-1. Saves the current display layout (through Windows' `QueryDisplayConfig`) and whether the
-   driver's device was enabled to `C:\ProgramData\SunshineVirtualDisplay\state\state.json`.
+1. Saves the current display layout (through Windows' `QueryDisplayConfig`), the device path of
+   each monitor in it, and whether the driver's device was enabled to
+   `C:\ProgramData\SunshineVirtualDisplay\state\state.json`.
 2. Adds `WIDTHxHEIGHT@FPS` to the driver's `vdd_settings.xml` if that mode is missing. The driver
    reads this file only when it starts, so if the file changes the script restarts the device.
 3. Enables the **Virtual Display Driver** device, then waits for its monitor to join the desktop.
@@ -70,16 +71,27 @@ scale Windows chose.
 `Disconnect-VirtualDisplay.ps1` (undo):
 
 1. Puts the virtual display's previous scale back.
-2. Restores the saved layout, so the physical display is primary again.
-3. Disables the **Virtual Display Driver** device, which removes the virtual monitor. It does this
+2. Disables the **Virtual Display Driver** device, which removes the virtual monitor. It does this
    even if the device was enabled before the stream. Pass `-KeepDriverEnabled` to leave it on. It
-   then waits for the virtual monitor to leave the desktop. If the device can't be disabled, the
-   script turns off the virtual monitor's display paths instead and exits with code 1.
-4. Checks that a physical display is primary. If the saved layout couldn't be applied (adapter IDs
-   change after a reboot), Windows applies the layout it remembers for the displays that are still
+   then waits for the virtual monitor to leave the desktop. This comes before any layout change,
+   because disabling the device works even when Windows refuses layout changes.
+3. Applies the saved layout to the physical monitors. Windows gives display adapters new IDs when
+   a driver restarts (the connect script restarts the virtual display driver to add a new mode) and
+   after a reboot. So the script matches each saved monitor to a connected one by its device path
+   and updates the IDs before applying the layout. The virtual monitor and any monitor that is no
+   longer connected are left out.
+4. If that fails, Windows applies the layout it remembers for the displays that are still
    connected. With the virtual display gone, that is your normal desktop.
+5. Checks the result: no virtual display is left on the desktop, and the monitor that was primary
+   before the stream is primary again.
 
-The log records each step and the device status before and after it is disabled.
+If Windows denies a layout change with `ERROR_ACCESS_DENIED` (error 5), the script retries for up
+to `-DesktopAccessWaitSeconds` (default 30). That error means the script can't reach the active
+desktop, for example while the lock screen or a UAC prompt is showing.
+
+If any step fails, the script exits with code 1 and keeps the saved state, so the next run can try
+again. The log records each step, the device status before and after it is disabled, which saved
+monitors were matched, and which desktop the script ran on.
 
 The scripts use only built-in Windows APIs (`user32` display functions through `Add-Type`) and
 the built-in `PnpDevice` PowerShell module. They need no third-party tools and work in Windows
@@ -249,6 +261,7 @@ Add these parameters to the do or undo command line after the script path.
 | `-KeepDriverEnabled` | Leave the driver's device enabled after restoring the layout. By default it is disabled, which removes the virtual monitor. |
 | `-DisableDriver` | Disable the driver's device even when no saved state exists. Use this to recover if the state file was lost. |
 | `-DisplayWaitSeconds` | How long to wait for the virtual monitor to leave the desktop after disabling the device (default `10`). |
+| `-DesktopAccessWaitSeconds` | How long to retry a layout change that Windows denies with `ERROR_ACCESS_DENIED` (default `30`). Sunshine waits for the undo command to finish. |
 | `-DeviceHardwareId`, `-DeviceFriendlyName`, `-AdapterName`, `-MonitorIdPattern`, `-StateDirectory`, `-LogPath` | Same as for the connect script. |
 
 ## Testing
@@ -298,9 +311,14 @@ virtual display is gone and the normal monitors come back.
   [Ending the session](#ending-the-session)). Closing the stream without quitting leaves the app
   running, so the undo command doesn't run. In the log, every undo run starts with
   `===== Disconnect-VirtualDisplay start =====`. If that line is missing, Sunshine didn't run
-  undo. If it's there, the `Step 3` and `Driver device after disabling` lines show what happened to
+  undo. If it's there, the `Step 2` and `Driver device after disabling` lines show what happened to
   the device. There, `problem=22` means the device is disabled and `problem=14` means Windows
   needs a restart to disable it.
+- **`ERROR_ACCESS_DENIED` (error 5) in the log:** Windows refused to change the layout. The
+  `Session ..., own desktop=..., input desktop=...` line shows the desktop the script ran on. An
+  input desktop other than `Default`, or `not accessible`, means the lock screen or a UAC prompt
+  was showing. Unlock the PC, then run `Disconnect-VirtualDisplay.ps1` from an elevated PowerShell
+  window. It uses the saved state that the failed run kept.
 - **The normal layout didn't come back:** to recover by hand, run
   `Disconnect-VirtualDisplay.ps1 -DisableDriver` from an elevated PowerShell window, or press
   **Win+P** and choose **PC screen only**.

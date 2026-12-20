@@ -3,13 +3,16 @@
     Sunshine "undo" prep command: turn the virtual display off and restore the saved display layout.
 
 .DESCRIPTION
-    Restores the virtual display's previous Windows scale and the display layout saved when the
-    stream started, then disables the Virtual Display Driver device so the virtual monitor is
-    removed, even if the device was enabled before the stream (pass -KeepDriverEnabled to leave it
-    on). It then checks that no virtual display is left on the desktop and that a physical display
-    is primary. If the saved layout cannot be applied (for example after a reboot, when adapter IDs
-    change), Windows is asked to apply the layout it remembers for the displays that are connected,
-    which brings back the normal physical monitor setup.
+    1. Restores the virtual display's previous Windows scale.
+    2. Disables the Virtual Display Driver device so the virtual monitor is removed, even if the
+       device was enabled before the stream (pass -KeepDriverEnabled to leave it on).
+    3. Applies the display layout saved when the stream started to the physical monitors. Saved
+       paths are matched to the connected monitors by device path, because adapter IDs change
+       when the driver restarts or the PC reboots.
+    4. If that fails, asks Windows to apply the layout it remembers for the connected displays.
+    5. Checks that no virtual display is left on the desktop and that the saved primary display is
+       primary again.
+    Any failure exits with code 1 and keeps the saved state for a retry.
 
     Sunshine runs this only when the app session ends (Quit in Moonlight, closing the app in the
     Sunshine web UI, starting a different app, or Sunshine stopping), not when a client merely
@@ -34,6 +37,9 @@ param(
     [string]$MonitorIdPattern = 'MTT1337',
     # How long to wait for the virtual display to leave the desktop after disabling the driver.
     [int]$DisplayWaitSeconds = 10,
+    # How long to keep retrying when Windows denies access to the display configuration
+    # (ERROR_ACCESS_DENIED, e.g. while the lock screen or a UAC prompt is showing).
+    [int]$DesktopAccessWaitSeconds = 30,
     [string]$StateDirectory = (Join-Path $env:ProgramData 'SunshineVirtualDisplay\state'),
     [string]$LogPath = (Join-Path $env:ProgramData 'SunshineVirtualDisplay\logs\sunshine-vdd.log')
 )
@@ -41,9 +47,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'SunshineVdd.psm1') -Force -DisableNameChecking
 
-# Disables the driver's device and waits for the virtual display to leave the desktop. If either
-# fails, deactivates the virtual display's paths instead so it at least stops being part of the
-# desktop. Returns an error message, or $null when the virtual display is gone.
+# Disables the driver's device and waits for the virtual display to leave the desktop. Returns an
+# error message, or $null when the virtual display is gone.
 function Remove-VirtualDisplay {
     param([string]$InstanceId)
     $problem = $null
@@ -66,13 +71,7 @@ function Remove-VirtualDisplay {
         return $null
     }
     if (-not $problem) { $problem = "the virtual display was still on the desktop $DisplayWaitSeconds seconds after disabling the driver device" }
-    Write-VddLog "Could not remove the virtual display: $problem; deactivating its display paths instead" 'ERROR'
-    try {
-        $n = Disable-VddVirtualDisplayPaths $AdapterName $MonitorIdPattern
-        Write-VddLog "Deactivated $n virtual display path(s)"
-    } catch {
-        Write-VddLog "Deactivating the virtual display paths failed: $($_.Exception.Message)" 'ERROR'
-    }
+    Write-VddLog "Could not remove the virtual display: $problem" 'ERROR'
     return $problem
 }
 
@@ -80,6 +79,7 @@ Initialize-VddLog -Path $LogPath
 Write-VddLog '===== Disconnect-VirtualDisplay start ====='
 Write-VddLog ("User={0}\{1} Admin={2} PS={3} SUNSHINE_APP_NAME={4} SUNSHINE_CLIENT_NAME={5}" -f
     $env:USERDOMAIN, $env:USERNAME, (Test-VddAdmin), $PSVersionTable.PSVersion, $env:SUNSHINE_APP_NAME, $env:SUNSHINE_CLIENT_NAME)
+try { Write-VddDesktopAccess } catch { Write-VddLog "Could not check desktop access: $($_.Exception.Message)" 'WARN' }
 
 try {
     if (-not (Test-VddAdmin)) {
@@ -93,9 +93,10 @@ try {
         if ($DisableDriver) {
             $device = Get-VddDevice -HardwareIds $DeviceHardwareId -FriendlyNames $DeviceFriendlyName
             $problem = Remove-VirtualDisplay -InstanceId $device.InstanceId
-            [void](Restore-VddDisplayDatabase)
+            $applied = Restore-VddDisplayDatabase -AccessWaitSeconds $DesktopAccessWaitSeconds
             Write-VddDisplayList 'Displays after restore:'
             if ($problem) { throw "Could not remove the virtual display: $problem" }
+            if (-not $applied) { throw "Could not apply Windows' remembered display layout" }
         } elseif (@(Get-VddAttachedVirtualDisplays $AdapterName $MonitorIdPattern).Count -gt 0) {
             Write-VddLog 'A virtual display is on the desktop, but without saved state it is left alone; run with -DisableDriver to remove it' 'WARN'
         }
@@ -103,6 +104,12 @@ try {
         exit 0
     }
     Write-VddLog "Saved state from $($state.CreatedAt); device $($state.DeviceInstanceId) was enabled before: $($state.DeviceWasEnabled)"
+    $savedTargets = @()
+    if ($state.PSObject.Properties['LayoutTargets'] -and $state.LayoutTargets) { $savedTargets = @($state.LayoutTargets | ForEach-Object { [string]$_ }) }
+    # Work out the saved primary monitor now: for older state files this needs the saved adapters,
+    # which may disappear once the driver is disabled.
+    $savedPrimary = Get-VddSnapshotPrimaryTarget -Snapshot (ConvertFrom-VddSnapshotRecord $state.Layout) -Targets $savedTargets
+    if ($savedPrimary) { Write-VddLog "Saved primary display: $savedPrimary" } else { Write-VddLog 'Saved primary display: unknown' 'WARN' }
 
     # Step 1: put the virtual display's scale back while it is still active. Best effort: the API
     # is undocumented, so a failure is logged and the rest of the restore continues.
@@ -117,50 +124,78 @@ try {
         Write-VddLog 'Step 1: no saved scale to restore'
     }
 
-    # Step 2: put the saved layout back, which makes the physical display primary again.
-    Write-VddLog 'Step 2: restoring the saved display layout'
-    $restored = $false
-    try {
-        $restored = Restore-VddDisplayConfig -Snapshot (ConvertFrom-VddSnapshotRecord $state.Layout)
-    } catch {
-        Write-VddLog "Layout restore failed: $($_.Exception.Message)" 'WARN'
-    }
-
-    # Step 3: turn the virtual display off. This happens even if the device was enabled before the
-    # stream: the Virtual Display Driver starts out enabled after installation, and leaving it on
-    # keeps the virtual monitor on the desktop after the stream.
+    # Step 2: turn the virtual display off first. Disabling the device does not need access to the
+    # desktop, removes the virtual monitor even if the layout calls below fail, and leaves only
+    # the physical monitors for the saved layout. This happens even if the device was enabled
+    # before the stream: the Virtual Display Driver starts out enabled after installation.
     $removeError = $null
     if ($KeepDriverEnabled) {
-        Write-VddLog 'Step 3: leaving the driver device enabled (-KeepDriverEnabled)'
+        Write-VddLog 'Step 2: leaving the driver device enabled (-KeepDriverEnabled)'
     } else {
         if ($state.DeviceWasEnabled) {
-            Write-VddLog 'Step 3: disabling the driver device to remove the virtual display (it was enabled before the stream; pass -KeepDriverEnabled to leave it on)'
+            Write-VddLog 'Step 2: disabling the driver device to remove the virtual display (it was enabled before the stream; pass -KeepDriverEnabled to leave it on)'
         } else {
-            Write-VddLog 'Step 3: disabling the driver device to remove the virtual display'
+            Write-VddLog 'Step 2: disabling the driver device to remove the virtual display'
         }
         $removeError = Remove-VirtualDisplay -InstanceId $state.DeviceInstanceId
     }
 
-    # Step 4: make sure a physical display is primary. With the virtual display gone, Windows'
-    # remembered layout for the remaining monitors is the normal desktop.
-    $attached = @(Get-VddDisplays | Where-Object { $_.Attached })
-    $primary = @($attached | Where-Object { $_.Primary })
-    $primaryIsVirtual = ($primary.Count -gt 0) -and (Test-VddIsVirtualDisplay $primary[0] $AdapterName $MonitorIdPattern)
-    if (-not $restored -or $primary.Count -eq 0 -or ($primaryIsVirtual -and -not $KeepDriverEnabled)) {
-        Write-VddLog ("Step 4: applying the Windows display database layout (saved layout restored: {0}, attached displays: {1}, primary is virtual: {2})" -f
-            $restored, $attached.Count, $primaryIsVirtual)
-        [void](Restore-VddDisplayDatabase)
-    } else {
-        Write-VddLog "Step 4: $($primary[0].DeviceName) is the primary display"
+    # Step 3: apply the saved layout to the monitors that are connected now.
+    Write-VddLog 'Step 3: restoring the saved display layout'
+    $restored = $false
+    try {
+        $restored = Restore-VddSavedLayout -State $state -MonitorIdPattern $MonitorIdPattern -DropVirtual:(-not $KeepDriverEnabled) -AccessWaitSeconds $DesktopAccessWaitSeconds
+    } catch {
+        Write-VddLog "Layout restore failed: $($_.Exception.Message)" 'WARN'
     }
 
+    # Step 4: if that failed, use Windows' remembered layout for the connected displays. With the
+    # virtual display gone, that is the normal desktop.
+    $databaseApplied = $false
+    if ($restored) {
+        Write-VddLog 'Step 4: not needed'
+    } else {
+        Write-VddLog 'Step 4: applying the Windows display database layout instead'
+        $databaseApplied = Restore-VddDisplayDatabase -AccessWaitSeconds $DesktopAccessWaitSeconds
+    }
+
+    # Last resort if the driver could not be disabled: take the virtual display off the desktop.
+    if (-not $KeepDriverEnabled -and @(Get-VddAttachedVirtualDisplays $AdapterName $MonitorIdPattern).Count -gt 0) {
+        try {
+            $n = Disable-VddVirtualDisplayPaths $AdapterName $MonitorIdPattern
+            Write-VddLog "Deactivated $n virtual display path(s)"
+        } catch {
+            Write-VddLog "Deactivating the virtual display paths failed: $($_.Exception.Message)" 'ERROR'
+        }
+    }
+
+    # Step 5: check the result. Any problem means a failed restore: exit 1 and keep the state.
     Start-Sleep -Milliseconds 500
     Write-VddDisplayList 'Displays after restore:'
-    if ($removeError) { throw "Display layout handled, but the virtual display could not be removed: $removeError" }
+    $failures = @()
+    if ($removeError) { $failures += "the virtual display could not be removed ($removeError)" }
+    if (-not $restored -and -not $databaseApplied) { $failures += "neither the saved layout nor Windows' remembered layout could be applied" }
+    $attached = @(Get-VddDisplays | Where-Object { $_.Attached })
+    $primary = @($attached | Where-Object { $_.Primary })
     if (-not $KeepDriverEnabled) {
         $left = @(Get-VddAttachedVirtualDisplays $AdapterName $MonitorIdPattern)
-        if ($left.Count -gt 0) { throw "Verification failed: virtual display $($left[0].DeviceName) is still on the desktop" }
+        if ($left.Count -gt 0) { $failures += "virtual display $($left[0].DeviceName) is still on the desktop" }
     }
+    if ($primary.Count -eq 0) {
+        $failures += 'no display is primary'
+    } elseif (-not $KeepDriverEnabled -and (Test-VddIsVirtualDisplay $primary[0] $AdapterName $MonitorIdPattern)) {
+        $failures += "the virtual display $($primary[0].DeviceName) is still primary"
+    }
+    if ($savedPrimary) {
+        $connected = Get-VddConnectedTargets
+        $currentPrimary = Get-VddPrimaryTarget
+        if ($connected.ContainsKey($savedPrimary) -and $currentPrimary -ne $savedPrimary) {
+            $failures += "the primary display is '$currentPrimary', expected '$savedPrimary'"
+        }
+    }
+    Write-VddLog ("Step 5: saved layout restored: {0}; Windows layout applied: {1}; problems: {2}" -f $restored, $databaseApplied, $failures.Count)
+    if ($failures.Count -gt 0) { throw ('Restore incomplete: ' + ($failures -join '; ')) }
+
     Remove-VddState -StateDirectory $StateDirectory
     Write-VddLog '===== Disconnect-VirtualDisplay done ====='
     exit 0
