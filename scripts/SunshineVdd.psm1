@@ -110,6 +110,9 @@ namespace SunshineVdd
 
         [DllImport("user32.dll")]
         public static extern int DisplayConfigGetDeviceInfo([In, Out] byte[] requestPacket);
+
+        [DllImport("user32.dll")]
+        public static extern int DisplayConfigSetDeviceInfo([In] byte[] setPacket);
     }
 
     public static class Gdi
@@ -409,6 +412,37 @@ namespace SunshineVdd
                 BitConverter.GetBytes(x + dx).CopyTo(s.Modes, m + 28);
                 BitConverter.GetBytes(y + dy).CopyTo(s.Modes, m + 32);
             }
+        }
+
+        // ---- Per-monitor DPI scaling (undocumented) ----
+        // Layout and values follow the open-source SetDPI tool (github.com/imniko/SetDPI, DpiHelper.h):
+        //   DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE = -3: header(20) + minScaleRel, curScaleRel, maxScaleRel (int32) = 0x20 bytes
+        //   DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE = -4: header(20) + scaleRel (int32) = 0x18 bytes
+        // DPI scale is a property of the source. All values are steps relative to the recommended
+        // scale, indexed into DpiValues (as observed in the Settings app).
+        public static readonly int[] DpiValues = new int[] { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
+
+        // Returns a Win32 error code (0 = success).
+        public static int GetDpiScale(DisplayConfigSnapshot s, int pathIndex, out int minRel, out int curRel, out int maxRel)
+        {
+            int p = pathIndex * PathSize;
+            byte[] packet = new byte[0x20];
+            WriteHeader(packet, unchecked((uint)-3), s.Paths, p + 0, p + 8);
+            int r = Native.DisplayConfigGetDeviceInfo(packet);
+            minRel = BitConverter.ToInt32(packet, 20);
+            curRel = BitConverter.ToInt32(packet, 24);
+            maxRel = BitConverter.ToInt32(packet, 28);
+            return r;
+        }
+
+        // Returns a Win32 error code (0 = success).
+        public static int SetDpiScale(DisplayConfigSnapshot s, int pathIndex, int scaleRel)
+        {
+            int p = pathIndex * PathSize;
+            byte[] packet = new byte[0x18];
+            WriteHeader(packet, unchecked((uint)-4), s.Paths, p + 0, p + 8);
+            BitConverter.GetBytes(scaleRel).CopyTo(packet, 20);
+            return Native.DisplayConfigSetDeviceInfo(packet);
         }
 
         // Moves the source mode referenced by a path to the given desktop position.
@@ -741,6 +775,113 @@ function Disable-VddOtherDisplays {
     $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
     $r = [SunshineVdd.Ccd]::Apply($s, $flags)
     if ($r -ne 0) { throw "SetDisplayConfig(deactivate other displays) failed with Win32 error $r" }
+}
+
+# ---------------------------------------------------------------------------
+# Display scaling (per-monitor DPI, undocumented Windows API - see Ccd.GetDpiScale)
+# ---------------------------------------------------------------------------
+
+function Get-VddActivePathIndex {
+    param([Parameter(Mandatory)]$Snapshot, [Parameter(Mandatory)][string]$GdiName)
+    for ($i = 0; $i -lt $Snapshot.PathCount; $i++) {
+        if ([SunshineVdd.Ccd]::IsPathActive($Snapshot, $i) -and ([SunshineVdd.Ccd]::GetSourceGdiName($Snapshot, $i) -ieq $GdiName)) { return $i }
+    }
+    return -1
+}
+
+# Returns Minimum/Recommended/Current/Maximum scale percentages for a display.
+function Get-VddDpiScale {
+    param([Parameter(Mandatory)][string]$GdiName)
+    $s = [SunshineVdd.Ccd]::Query($true)
+    $index = Get-VddActivePathIndex -Snapshot $s -GdiName $GdiName
+    if ($index -lt 0) { throw "No active display path for $GdiName" }
+    $minRel = 0; $curRel = 0; $maxRel = 0
+    $r = [SunshineVdd.Ccd]::GetDpiScale($s, $index, [ref]$minRel, [ref]$curRel, [ref]$maxRel)
+    if ($r -ne 0) { throw "DisplayConfigGetDeviceInfo(GET_DPI_SCALE) failed with Win32 error $r" }
+    $values = [SunshineVdd.Ccd]::DpiValues
+    $recIndex = [math]::Abs($minRel)
+    if ($maxRel -lt 0 -or ($recIndex + $maxRel) -ge $values.Count) {
+        throw "Unexpected DPI scale range from Windows (minRel=$minRel, maxRel=$maxRel); the undocumented API may have changed"
+    }
+    if ($curRel -lt $minRel) { $curRel = $minRel }
+    if ($curRel -gt $maxRel) { $curRel = $maxRel }
+    return [pscustomobject]@{
+        Minimum          = $values[0]
+        Recommended      = $values[$recIndex]
+        Current          = $values[$recIndex + $curRel]
+        Maximum          = $values[$recIndex + $maxRel]
+        RecommendedIndex = $recIndex
+    }
+}
+
+# Sets a display's scale. The percentage is clamped to what Windows allows for the display and
+# snapped to the nearest step. Returns the percentage that was applied.
+function Set-VddDpiScale {
+    param([Parameter(Mandatory)][string]$GdiName, [Parameter(Mandatory)][int]$Percent)
+    $info = Get-VddDpiScale -GdiName $GdiName
+    $values = [SunshineVdd.Ccd]::DpiValues
+    $target = [math]::Min([math]::Max($Percent, $info.Minimum), $info.Maximum)
+    $best = $values[0]
+    foreach ($v in $values) {
+        if ($v -le $info.Maximum -and [math]::Abs($v - $target) -lt [math]::Abs($best - $target)) { $best = $v }
+    }
+    if ($best -ne $Percent) { Write-VddLog "Scale $Percent% adjusted to $best% (allowed for ${GdiName}: $($info.Minimum)%-$($info.Maximum)%, recommended $($info.Recommended)%)" 'WARN' }
+    if ($best -eq $info.Current) {
+        Write-VddLog "$GdiName is already at $best% scale"
+        return $best
+    }
+    $rel = [array]::IndexOf($values, $best) - $info.RecommendedIndex
+    $s = [SunshineVdd.Ccd]::Query($true)
+    $index = Get-VddActivePathIndex -Snapshot $s -GdiName $GdiName
+    if ($index -lt 0) { throw "No active display path for $GdiName" }
+    $r = [SunshineVdd.Ccd]::SetDpiScale($s, $index, $rel)
+    if ($r -ne 0) { throw "DisplayConfigSetDeviceInfo(SET_DPI_SCALE) failed with Win32 error $r" }
+    $after = Get-VddDpiScale -GdiName $GdiName
+    Write-VddLog "Set $GdiName scale from $($info.Current)% to $($after.Current)%"
+    return $after.Current
+}
+
+# Picks a scale for a client resolution. Built-in rules apply unless the JSON settings file at
+# $ConfigPath overrides them. Returns 0 when scaling is turned off in the file.
+function Get-VddScaleForResolution {
+    param([Parameter(Mandatory)][int]$Width, [Parameter(Mandatory)][int]$Height, [string]$ConfigPath)
+    # Rules compare against the shorter side, so a portrait iPad mode scales like the landscape one.
+    $rules = @(
+        @{ minShortSide = 1600; scale = 200 },
+        @{ minShortSide = 1440; scale = 150 },
+        @{ minShortSide = 1200; scale = 125 },
+        @{ minShortSide = 0; scale = 100 }
+    )
+    $exact = @{}
+    $source = 'built-in rules'
+    if ($ConfigPath -and (Test-Path -LiteralPath $ConfigPath)) {
+        $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $source = $ConfigPath
+        if ($config.PSObject.Properties['enabled'] -and $config.enabled -eq $false) {
+            Write-VddLog "Scaling is turned off in $ConfigPath"
+            return 0
+        }
+        if ($config.PSObject.Properties['resolutions'] -and $config.resolutions) {
+            foreach ($prop in $config.resolutions.PSObject.Properties) { $exact[$prop.Name.ToLowerInvariant()] = [int]$prop.Value }
+        }
+        if ($config.PSObject.Properties['rules'] -and $config.rules) {
+            $rules = @($config.rules | ForEach-Object { @{ minShortSide = [int]$_.minShortSide; scale = [int]$_.scale } })
+        }
+    }
+    $key = "${Width}x${Height}"
+    if ($exact.ContainsKey($key)) {
+        Write-VddLog "Scale for $key from $source (exact resolution): $($exact[$key])%"
+        return $exact[$key]
+    }
+    $short = [math]::Min($Width, $Height)
+    foreach ($rule in ($rules | Sort-Object { $_.minShortSide } -Descending)) {
+        if ($short -ge $rule.minShortSide) {
+            Write-VddLog "Scale for $key from $source (shorter side $short >= $($rule.minShortSide)): $($rule.scale)%"
+            return $rule.scale
+        }
+    }
+    Write-VddLog "No scaling rule in $source matches $key; leaving scale unchanged" 'WARN'
+    return 0
 }
 
 function Get-VddDispChangeText {

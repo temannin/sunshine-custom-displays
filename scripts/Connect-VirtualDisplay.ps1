@@ -9,9 +9,11 @@
       2. adds WIDTHxHEIGHT@FPS to the Virtual Display Driver's vdd_settings.xml if it is missing,
       3. enables the driver's device (restarting it when the settings file changed),
       4. sets the virtual display to the requested mode and makes it the primary display,
-      5. optionally deactivates every other display (-DisablePhysicalDisplays).
+      5. optionally deactivates every other display (-DisablePhysicalDisplays),
+      6. sets the virtual display's Windows scaling for the client resolution (see scaling.json).
     If any step fails, the saved layout is restored and the driver is put back the way it was, so the
-    physical display stays usable. Disconnect-VirtualDisplay.ps1 undoes a successful run.
+    physical display stays usable. A scaling failure is only logged; it never stops the stream.
+    Disconnect-VirtualDisplay.ps1 undoes a successful run, including the previous scale.
 
     Requires administrator rights (set "elevated": true on the Sunshine prep command).
 
@@ -47,7 +49,13 @@ param(
     [string]$StateDirectory = (Join-Path $env:ProgramData 'SunshineVirtualDisplay\state'),
     [string]$LogPath = (Join-Path $env:ProgramData 'SunshineVirtualDisplay\logs\sunshine-vdd.log'),
     # Exit 0 after a failed (rolled back) setup so Sunshine still streams the physical display.
-    [switch]$ContinueOnError
+    [switch]$ContinueOnError,
+    # Scaling rules (JSON). Missing file = built-in rules. See README "Display scaling".
+    [string]$ScalingConfigPath = (Join-Path $PSScriptRoot 'scaling.json'),
+    # Force this scale percentage (e.g. 200) instead of the rules.
+    [int]$Scale = 0,
+    # Leave Windows scaling alone.
+    [switch]$NoScaling
 )
 
 $ErrorActionPreference = 'Stop'
@@ -201,6 +209,30 @@ try {
     }
     if ($final.Width -ne $w -or $final.Height -ne $h) {
         Write-VddLog "Virtual display reports $($final.Width)x$($final.Height), expected ${w}x${h}" 'WARN'
+    }
+
+    # Scaling is best effort: it uses an undocumented Windows API, so a failure is logged and the
+    # stream goes ahead at whatever scale Windows chose.
+    if (-not $NoScaling) {
+        try {
+            $wanted = $Scale
+            if ($wanted -le 0) { $wanted = Get-VddScaleForResolution -Width $w -Height $h -ConfigPath $ScalingConfigPath }
+            if ($wanted -gt 0) {
+                $before = Get-VddDpiScale -GdiName $vdd.DeviceName
+                Write-VddLog ("Scale of $($vdd.DeviceName) before: current {0}%, recommended {1}%, maximum {2}%" -f $before.Current, $before.Recommended, $before.Maximum)
+                if (-not ($state.PSObject.Properties['Scale'] -and $state.Scale)) {
+                    # Keep the first saved value if an earlier session's undo never ran.
+                    $state | Add-Member -NotePropertyName Scale -NotePropertyValue ([pscustomobject]@{
+                            DeviceName = $vdd.DeviceName
+                            Previous   = $before.Current
+                        }) -Force
+                    Write-VddState -StateDirectory $StateDirectory -State $state
+                }
+                [void](Set-VddDpiScale -GdiName $vdd.DeviceName -Percent $wanted)
+            }
+        } catch {
+            Write-VddLog "Could not set display scaling (continuing without it): $($_.Exception.Message)" 'WARN'
+        }
     }
 
     $state.Applied = $true

@@ -6,7 +6,8 @@
 #
 # What it does:
 #   1. Relaunches itself elevated if needed (one UAC prompt).
-#   2. Downloads the connect/disconnect scripts into %ProgramData%\SunshineVirtualDisplay.
+#   2. Downloads the connect/disconnect scripts into %ProgramData%\SunshineVirtualDisplay, plus a
+#      default scaling.json if there isn't one yet (an existing one is never overwritten).
 #   3. Backs up sunshine.conf, then adds or updates only this project's global_prep_cmd entry,
 #      keeping every other prep command as it was.
 #   4. Restarts the Sunshine service so it reads the new configuration.
@@ -212,7 +213,7 @@ function Invoke-SunshineVddInstaller {
         }
         $state = Join-Path $Options.InstallDirectory 'state'
         if (Test-Path -LiteralPath $state) { Remove-Item -LiteralPath $state -Recurse -Force }
-        Write-Step "Uninstalled. Logs are kept in $(Join-Path $Options.InstallDirectory 'logs')"
+        Write-Step "Uninstalled. Logs and scaling.json are kept in $($Options.InstallDirectory)"
         Write-Note 'Modes added to vdd_settings.xml are left in place (a .sunshine-backup copy of the original sits next to it).'
         return
     }
@@ -240,6 +241,16 @@ function Invoke-SunshineVddInstaller {
             Move-Item -LiteralPath (Join-Path $staging $f) -Destination (Join-Path $Options.InstallDirectory $f) -Force
             Unblock-File -LiteralPath (Join-Path $Options.InstallDirectory $f)
             Write-Note "Installed $f"
+        }
+        # scaling.json holds the user's scaling rules: install the default once, never overwrite it.
+        $scalingTarget = Join-Path $Options.InstallDirectory 'scaling.json'
+        if (Test-Path -LiteralPath $scalingTarget) {
+            Write-Note 'Kept your existing scaling.json'
+        } else {
+            Invoke-WebRequest -UseBasicParsing -Uri "$rawBase/scripts/scaling.json" -OutFile (Join-Path $staging 'scaling.json')
+            Move-Item -LiteralPath (Join-Path $staging 'scaling.json') -Destination $scalingTarget
+            Unblock-File -LiteralPath $scalingTarget
+            Write-Note 'Installed default scaling.json'
         }
     } finally {
         Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
