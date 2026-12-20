@@ -2,8 +2,8 @@
 
 Sunshine prep-command scripts for Windows. When a Moonlight client connects, they switch the host
 to a [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) monitor
-that uses the client's own resolution and refresh rate. When the session ends, they restore your
-normal monitor setup.
+that uses the client's own resolution and refresh rate. When you quit the app in Moonlight, they
+turn the virtual display off and restore your normal monitor setup.
 
 Streaming from an iPad then fills the iPad screen (4:3, for example 2732x2048) instead of showing
 the PC monitor's 16:9 picture with black bars.
@@ -29,8 +29,10 @@ the PC monitor's 16:9 picture with black bars.
 3. **Connect from the iPad.** In Moonlight's settings, set the resolution to the iPad's native
    resolution and choose a frame rate. Then start any app. The host switches to a virtual display
    with that exact mode and streams it.
-4. **Quit the session** (in Moonlight, long-press the app and choose **Quit**) to return to your
-   normal displays.
+4. **Quit the app when you're done**: in Moonlight, tap the running app (or long-press it) and
+   choose **Quit App**. This turns the virtual display off and brings your normal displays back.
+   Just closing the stream on the iPad only disconnects. The app keeps running on the host and the
+   virtual display stays on. See [Ending the session](#ending-the-session).
 
 To also turn off the physical monitors while streaming, run the installer with
 `-DisablePhysicalDisplays`:
@@ -42,9 +44,9 @@ To also turn off the physical monitors while streaming, run the installer with
 ## How it works
 
 Sunshine runs *global prep commands* around every app it streams. It runs the **do** command
-before the stream starts and the **undo** command when the app is closed or the last session ends.
-It passes the client's requested mode in the `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`
-and `SUNSHINE_CLIENT_FPS` environment variables.
+when an app is launched and the **undo** command when that app is quit (see
+[Ending the session](#ending-the-session)). It passes the client's requested mode in the
+`SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT` and `SUNSHINE_CLIENT_FPS` environment variables.
 
 `Connect-VirtualDisplay.ps1` (do):
 
@@ -65,15 +67,46 @@ cancels the launch. You can use `-ContinueOnError` to stream the physical displa
 Scaling is the exception: if it fails, the script logs a warning and the stream goes ahead at the
 scale Windows chose.
 
-`Disconnect-VirtualDisplay.ps1` (undo) puts the virtual display's previous scale back, restores the
-saved layout, and disables the device again if
-it was disabled before the stream. If the saved layout can no longer be applied (adapter IDs change
-after a reboot), Windows applies the layout it remembers for the displays that are still connected.
-With the virtual display gone, that is your normal desktop.
+`Disconnect-VirtualDisplay.ps1` (undo):
+
+1. Puts the virtual display's previous scale back.
+2. Restores the saved layout, so the physical display is primary again.
+3. Disables the **Virtual Display Driver** device, which removes the virtual monitor. It does this
+   even if the device was enabled before the stream. Pass `-KeepDriverEnabled` to leave it on. It
+   then waits for the virtual monitor to leave the desktop. If the device can't be disabled, the
+   script turns off the virtual monitor's display paths instead and exits with code 1.
+4. Checks that a physical display is primary. If the saved layout couldn't be applied (adapter IDs
+   change after a reboot), Windows applies the layout it remembers for the displays that are still
+   connected. With the virtual display gone, that is your normal desktop.
+
+The log records each step and the device status before and after it is disabled.
 
 The scripts use only built-in Windows APIs (`user32` display functions through `Add-Type`) and
 the built-in `PnpDevice` PowerShell module. They need no third-party tools and work in Windows
 PowerShell 5.1 and PowerShell 7.
+
+## Ending the session
+
+Sunshine runs the undo command only when the app *session* ends, not when the client disconnects.
+In Sunshine's source (`proc_t::terminate()` in `src/process.cpp`), undo runs when:
+
+- you quit the app from Moonlight (**Quit App**),
+- you close the app in the Sunshine web UI (**Troubleshooting > Force Close**),
+- a client starts a different app (Sunshine quits the running one first),
+- Sunshine stops or restarts, or
+- the app's own process exits. The default **Desktop** app has no process, so it never ends by
+  itself.
+
+When the stream just stops (you close it on the iPad, switch away from Moonlight, or lose the
+network), Sunshine only pauses the app. It doesn't run undo, and the virtual display stays on so
+that you can resume where you left off. Moonlight for iPad and iPhone has no setting that quits the
+app when the stream ends. To end the session:
+
+1. In Moonlight, open the host's app list.
+2. Tap the app that is still running (or long-press it) and choose **Quit App**.
+
+If you're away from the iPad, use **Force Close** on the **Troubleshooting** page of the Sunshine web
+UI (`https://localhost:47990`), or restart the Sunshine service.
 
 ## Display scaling
 
@@ -132,9 +165,10 @@ and logs any change.
   and read its settings from `C:\VirtualDisplayDriver\vdd_settings.xml`. If the registry value
   `HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH` is set, they use the folder it names
   instead, as the driver does.
-- The driver device can start out enabled or disabled. The scripts put it back in whichever state
-  it was in before. If it is disabled before streaming, Windows only sees the virtual monitor
-  during a stream.
+- The driver device can start out enabled or disabled. The connect script enables it, and the
+  disconnect script disables it, so Windows only sees the virtual monitor during a stream. If you
+  need the virtual monitor outside streams (for example, on a headless host), add
+  `-KeepDriverEnabled` to the undo command.
 - In Sunshine, leave the capture display **unset** (`output_name`), so Sunshine streams the primary
   display. Leave the display device options off (`dd_configuration_option = disabled`, the default)
   so they don't change the display configuration that the scripts just set up.
@@ -212,9 +246,10 @@ Add these parameters to the do or undo command line after the script path.
 
 | Parameter | Purpose |
 | --- | --- |
-| `-KeepDriverEnabled` | Leave the driver's device enabled after restoring the layout. |
+| `-KeepDriverEnabled` | Leave the driver's device enabled after restoring the layout. By default it is disabled, which removes the virtual monitor. |
 | `-DisableDriver` | Disable the driver's device even when no saved state exists. Use this to recover if the state file was lost. |
-| `-DeviceHardwareId`, `-DeviceFriendlyName`, `-StateDirectory`, `-LogPath` | Same as for the connect script. |
+| `-DisplayWaitSeconds` | How long to wait for the virtual monitor to leave the desktop after disabling the device (default `10`). |
+| `-DeviceHardwareId`, `-DeviceFriendlyName`, `-AdapterName`, `-MonitorIdPattern`, `-StateDirectory`, `-LogPath` | Same as for the connect script. |
 
 ## Testing
 
@@ -232,7 +267,8 @@ If you run the test from a Remote Desktop session, the result won't match a real
 RDP replaces the console displays. Run it at the machine, or through Sunshine itself.
 
 Then test through Sunshine: connect from Moonlight, start an app, check that the stream fills the
-iPad, quit the app, and check that the normal monitors come back.
+iPad, quit the app (**Quit App** in Moonlight, not just closing the stream), and check that the
+virtual display is gone and the normal monitors come back.
 
 ## Troubleshooting
 
@@ -258,10 +294,16 @@ iPad, quit the app, and check that the normal monitors come back.
   [Display scaling](#display-scaling)). If the log shows `Could not set display scaling`, the
   undocumented API failed on your Windows build. Set the scale by hand in
   **Settings > System > Display** while streaming and add `-NoScaling` to the do command.
-- **The normal layout didn't come back:** first check that the session was actually quit, because
-  disconnecting without quitting leaves the app running and the undo command doesn't run. To recover
-  by hand, run `Disconnect-VirtualDisplay.ps1 -DisableDriver` from an elevated PowerShell window,
-  or press **Win+P** and choose **PC screen only**.
+- **The virtual display stays on after the stream:** first check that the app was quit (see
+  [Ending the session](#ending-the-session)). Closing the stream without quitting leaves the app
+  running, so the undo command doesn't run. In the log, every undo run starts with
+  `===== Disconnect-VirtualDisplay start =====`. If that line is missing, Sunshine didn't run
+  undo. If it's there, the `Step 3` and `Driver device after disabling` lines show what happened to
+  the device. There, `problem=22` means the device is disabled and `problem=14` means Windows
+  needs a restart to disable it.
+- **The normal layout didn't come back:** to recover by hand, run
+  `Disconnect-VirtualDisplay.ps1 -DisableDriver` from an elevated PowerShell window, or press
+  **Win+P** and choose **PC screen only**.
 - **The physical monitor stays black:** as a last resort, disable **Virtual Display Driver** in
   **Device Manager > Display adapters** (in Safe Mode if needed) and restart.
 
