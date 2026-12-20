@@ -1,0 +1,222 @@
+<#
+.SYNOPSIS
+    Sunshine "do" prep command: switch to a Virtual Display Driver monitor that matches the client.
+
+.DESCRIPTION
+    Reads SUNSHINE_CLIENT_WIDTH, SUNSHINE_CLIENT_HEIGHT and SUNSHINE_CLIENT_FPS (set by Sunshine for
+    prep commands), then:
+      1. saves the current display layout and driver state to a state file,
+      2. adds WIDTHxHEIGHT@FPS to the Virtual Display Driver's vdd_settings.xml if it is missing,
+      3. enables the driver's device (restarting it when the settings file changed),
+      4. sets the virtual display to the requested mode and makes it the primary display,
+      5. optionally deactivates every other display (-DisablePhysicalDisplays).
+    If any step fails, the saved layout is restored and the driver is put back the way it was, so the
+    physical display stays usable. Disconnect-VirtualDisplay.ps1 undoes a successful run.
+
+    Requires administrator rights (set "elevated": true on the Sunshine prep command).
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File Connect-VirtualDisplay.ps1
+
+.EXAMPLE
+    # Manual test without Sunshine:
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File Connect-VirtualDisplay.ps1 -Width 2732 -Height 2048 -RefreshRate 120
+#>
+[CmdletBinding()]
+param(
+    # Overrides SUNSHINE_CLIENT_WIDTH.
+    [int]$Width,
+    # Overrides SUNSHINE_CLIENT_HEIGHT.
+    [int]$Height,
+    # Overrides SUNSHINE_CLIENT_FPS.
+    [double]$RefreshRate,
+    # Deactivate every display except the virtual one while streaming.
+    [switch]$DisablePhysicalDisplays,
+    # Path to vdd_settings.xml. Default: HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH, else C:\VirtualDisplayDriver.
+    [string]$VddSettingsPath,
+    # Hardware IDs that identify the driver's device in Device Manager.
+    [string[]]$DeviceHardwareId = @('Root\MttVDD'),
+    # Device Manager names that identify the driver's device (current and older releases).
+    [string[]]$DeviceFriendlyName = @('Virtual Display Driver', 'IddSampleDriver Device HDR'),
+    # Adapter names reported by EnumDisplayDevices for the virtual display.
+    [string[]]$AdapterName = @('Virtual Display Driver', 'IddSampleDriver Device HDR'),
+    # Text in the virtual monitor's device ID (EDID manufacturer MTT, product 1337 by default).
+    [string]$MonitorIdPattern = 'MTT1337',
+    # How long to wait for the virtual display to appear after enabling the driver.
+    [int]$DisplayWaitSeconds = 20,
+    [string]$StateDirectory = (Join-Path $env:ProgramData 'SunshineVirtualDisplay\state'),
+    [string]$LogPath = (Join-Path $env:ProgramData 'SunshineVirtualDisplay\logs\sunshine-vdd.log'),
+    # Exit 0 after a failed (rolled back) setup so Sunshine still streams the physical display.
+    [switch]$ContinueOnError
+)
+
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'SunshineVdd.psm1') -Force -DisableNameChecking
+
+function Read-ClientValue {
+    param([string]$Name, $Explicit)
+    if ($Explicit) { return $Explicit }
+    $raw = [Environment]::GetEnvironmentVariable($Name)
+    if ([string]::IsNullOrWhiteSpace($raw)) { throw "$Name is not set (is this running as a Sunshine prep command?)" }
+    $value = 0.0
+    if (-not [double]::TryParse($raw.Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$value) -or $value -le 0) {
+        throw "$Name has an invalid value: '$raw'"
+    }
+    return $value
+}
+
+function Wait-VirtualDisplay {
+    param([int]$TimeoutSeconds)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $extendAt = (Get-Date).AddSeconds([math]::Max(3, [int]($TimeoutSeconds / 3)))
+    $extendTried = $false
+    while ($true) {
+        $candidates = @(Get-VddDisplays | Where-Object { Test-VddIsVirtualDisplay $_ $AdapterName $MonitorIdPattern })
+        $attached = @($candidates | Where-Object { $_.Attached })
+        if ($attached.Count -gt 0) { return $attached[0] }
+        $now = Get-Date
+        if (-not $extendTried -and $now -ge $extendAt) {
+            # Windows can remember the virtual monitor as "not part of the desktop"; extending
+            # the desktop to every connected display attaches it.
+            Write-VddLog 'Virtual display not attached to the desktop yet; applying extend topology'
+            [void][SunshineVdd.Ccd]::ApplyTopology([SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_TOPOLOGY_EXTEND)
+            $extendTried = $true
+        }
+        if ($now -ge $deadline) {
+            Write-VddDisplayList 'Displays at timeout:'
+            throw "Virtual display did not appear on the desktop within $TimeoutSeconds seconds"
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+function Invoke-Rollback {
+    param($State)
+    Write-VddLog 'Rolling back to the saved display setup' 'WARN'
+    $restored = $false
+    try {
+        if ($State -and $State.Layout) {
+            $restored = Restore-VddDisplayConfig -Snapshot (ConvertFrom-VddSnapshotRecord $State.Layout)
+        }
+    } catch { Write-VddLog "Layout restore failed: $_" 'ERROR' }
+    try {
+        if ($State -and -not $State.DeviceWasEnabled -and (Test-VddDeviceEnabled -InstanceId $State.DeviceInstanceId)) {
+            Disable-VddDevice -InstanceId $State.DeviceInstanceId
+            Start-Sleep -Seconds 1
+        }
+    } catch { Write-VddLog "Could not disable the virtual display device: $_" 'ERROR' }
+    if (-not $restored) {
+        try { [void](Restore-VddDisplayDatabase) } catch { Write-VddLog "Database restore failed: $_" 'ERROR' }
+    }
+    Write-VddDisplayList 'Displays after rollback:'
+}
+
+Initialize-VddLog -Path $LogPath
+Write-VddLog '===== Connect-VirtualDisplay start ====='
+Write-VddLog ("User={0}\{1} Admin={2} PS={3} SUNSHINE_CLIENT_WIDTH={4} SUNSHINE_CLIENT_HEIGHT={5} SUNSHINE_CLIENT_FPS={6}" -f
+    $env:USERDOMAIN, $env:USERNAME, (Test-VddAdmin), $PSVersionTable.PSVersion, $env:SUNSHINE_CLIENT_WIDTH, $env:SUNSHINE_CLIENT_HEIGHT, $env:SUNSHINE_CLIENT_FPS)
+
+$state = $null
+$changesStarted = $false
+try {
+    $w = [int](Read-ClientValue 'SUNSHINE_CLIENT_WIDTH' $Width)
+    $h = [int](Read-ClientValue 'SUNSHINE_CLIENT_HEIGHT' $Height)
+    $fps = [double](Read-ClientValue 'SUNSHINE_CLIENT_FPS' $RefreshRate)
+    $hz = [int][math]::Round($fps)
+    Write-VddLog "Requested mode: ${w}x${h}@${fps}"
+
+    if (-not (Test-VddAdmin)) {
+        throw 'Administrator rights are required (enable "elevated" on the Sunshine prep command)'
+    }
+
+    $settingsPath = Resolve-VddSettingsPath -Override $VddSettingsPath
+    Write-VddLog "Driver settings file: $settingsPath"
+    $device = Get-VddDevice -HardwareIds $DeviceHardwareId -FriendlyNames $DeviceFriendlyName
+    Write-VddLog "Driver device: $($device.FriendlyName) [$($device.InstanceId)] status=$($device.Status)"
+    Write-VddDisplayList 'Displays before changes:'
+
+    $state = Read-VddState -StateDirectory $StateDirectory
+    if ($state) {
+        # The previous session's undo did not run. Its snapshot describes the real original
+        # layout; taking a new one now could capture the virtual display as primary.
+        Write-VddLog "Found saved state from $($state.CreatedAt) (previous undo did not run); keeping it" 'WARN'
+    } else {
+        $snapshot = [SunshineVdd.Ccd]::Query($true)
+        $state = [pscustomobject][ordered]@{
+            Version          = 1
+            CreatedAt        = (Get-Date).ToString('o')
+            DeviceInstanceId = $device.InstanceId
+            DeviceWasEnabled = ($device.Status -eq 'OK')
+            Layout           = (ConvertTo-VddSnapshotRecord $snapshot)
+            Displays         = @(Get-VddDisplays | Where-Object { $_.Attached } | ForEach-Object { Format-VddDisplay $_ })
+            Applied          = $false
+        }
+        Write-VddState -StateDirectory $StateDirectory -State $state
+        Write-VddLog "Saved display layout ($($snapshot.PathCount) active paths) and driver state to $StateDirectory"
+    }
+
+    $changesStarted = $true
+    $settingsChanged = Set-VddModeAvailable -Path $settingsPath -Width $w -Height $h -RefreshRate $fps
+    if (-not (Test-VddDeviceEnabled -InstanceId $device.InstanceId)) {
+        Enable-VddDevice -InstanceId $device.InstanceId
+    } elseif ($settingsChanged) {
+        # The driver reads vdd_settings.xml when it starts, so restart it to pick up the new mode.
+        Write-VddLog 'Restarting the driver so it reads the new mode'
+        Disable-VddDevice -InstanceId $device.InstanceId
+        Start-Sleep -Seconds 2
+        Enable-VddDevice -InstanceId $device.InstanceId
+    }
+
+    $vdd = Wait-VirtualDisplay -TimeoutSeconds $DisplayWaitSeconds
+    Write-VddLog ('Virtual display: ' + (Format-VddDisplay $vdd))
+
+    $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, $hz, $true)
+    if ($r -ne 0) {
+        Write-VddLog ("Mode ${w}x${h}@${hz} rejected ({0}). Modes offered: {1}" -f (Get-VddDispChangeText $r), (([SunshineVdd.Gdi]::GetModes($vdd.DeviceName)) -join ', ')) 'WARN'
+        $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, 0, $true)
+        if ($r -ne 0) { throw "The virtual display does not offer ${w}x${h} ($(Get-VddDispChangeText $r))" }
+        Write-VddLog "Falling back to ${w}x${h} at the driver's default refresh rate" 'WARN'
+        $hz = 0
+    }
+    $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, $hz, $false)
+    if ($r -ne 0) { throw "Setting ${w}x${h}@${hz} on $($vdd.DeviceName) failed ($(Get-VddDispChangeText $r))" }
+    Write-VddLog "Set $($vdd.DeviceName) to ${w}x${h}@${hz}"
+
+    $current = @(Get-VddDisplays | Where-Object { $_.DeviceName -eq $vdd.DeviceName })[0]
+    if (-not $current.Primary) {
+        $r = [SunshineVdd.Gdi]::SetPrimary($vdd.DeviceName)
+        if ($r -ne 0) { throw "Making $($vdd.DeviceName) the primary display failed ($(Get-VddDispChangeText $r))" }
+        Write-VddLog "Made $($vdd.DeviceName) the primary display"
+    }
+
+    if ($DisablePhysicalDisplays) {
+        Disable-VddOtherDisplays -KeepGdiName $vdd.DeviceName
+        Write-VddLog 'Deactivated the other displays'
+    }
+
+    Start-Sleep -Milliseconds 500
+    Write-VddDisplayList 'Displays after changes:'
+    $final = @(Get-VddDisplays | Where-Object { $_.DeviceName -eq $vdd.DeviceName })[0]
+    if (-not $final.Attached -or -not $final.Primary) {
+        throw "Verification failed: $($vdd.DeviceName) is not the attached primary display"
+    }
+    if ($final.Width -ne $w -or $final.Height -ne $h) {
+        Write-VddLog "Virtual display reports $($final.Width)x$($final.Height), expected ${w}x${h}" 'WARN'
+    }
+
+    $state.Applied = $true
+    Write-VddState -StateDirectory $StateDirectory -State $state
+    Write-VddLog '===== Connect-VirtualDisplay done ====='
+    exit 0
+} catch {
+    Write-VddLog "Setup failed: $($_.Exception.Message)" 'ERROR'
+    Write-VddLog "At: $($_.InvocationInfo.PositionMessage)" 'DEBUG'
+    if ($_.ScriptStackTrace) { Write-VddLog "Stack: $($_.ScriptStackTrace)" 'DEBUG' }
+    if ($changesStarted) {
+        Invoke-Rollback -State $state
+        try { Remove-VddState -StateDirectory $StateDirectory } catch { Write-VddLog "Could not remove state: $_" 'WARN' }
+    }
+    Write-VddLog '===== Connect-VirtualDisplay failed ====='
+    if ($ContinueOnError) { exit 0 }
+    exit 1
+}
