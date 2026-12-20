@@ -184,8 +184,7 @@ try {
 
     $current = @(Get-VddDisplays | Where-Object { $_.DeviceName -eq $vdd.DeviceName })[0]
     if (-not $current.Primary) {
-        $r = [SunshineVdd.Gdi]::SetPrimary($vdd.DeviceName)
-        if ($r -ne 0) { throw "Making $($vdd.DeviceName) the primary display failed ($(Get-VddDispChangeText $r))" }
+        Set-VddPrimaryDisplay -GdiName $vdd.DeviceName
         Write-VddLog "Made $($vdd.DeviceName) the primary display"
     }
 
