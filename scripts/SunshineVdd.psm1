@@ -1,0 +1,722 @@
+# SunshineVdd.psm1
+# Shared helpers for Connect-VirtualDisplay.ps1 and Disconnect-VirtualDisplay.ps1.
+#
+# Uses only built-in Windows APIs:
+#   - user32 EnumDisplayDevices / EnumDisplaySettingsEx / ChangeDisplaySettingsEx (mode, primary)
+#   - user32 QueryDisplayConfig / SetDisplayConfig / DisplayConfigGetDeviceInfo (save/restore topology)
+#   - PnpDevice module (Get/Enable/Disable-PnpDevice) for the Virtual Display Driver device
+#
+# Compatible with Windows PowerShell 5.1 and PowerShell 7+.
+
+Set-StrictMode -Version 2.0
+
+$script:LogPath = $null
+
+if (-not ('SunshineVdd.Gdi' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace SunshineVdd
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DISPLAY_DEVICE
+    {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public int StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
+    // Display variant of DEVMODEW (220 bytes).
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DEVMODE
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+        public ushort dmSpecVersion;
+        public ushort dmDriverVersion;
+        public ushort dmSize;
+        public ushort dmDriverExtra;
+        public uint dmFields;
+        public int dmPositionX;
+        public int dmPositionY;
+        public uint dmDisplayOrientation;
+        public uint dmDisplayFixedOutput;
+        public short dmColor;
+        public short dmDuplex;
+        public short dmYResolution;
+        public short dmTTOption;
+        public short dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+        public ushort dmLogPixels;
+        public uint dmBitsPerPel;
+        public uint dmPelsWidth;
+        public uint dmPelsHeight;
+        public uint dmDisplayFlags;
+        public uint dmDisplayFrequency;
+        public uint dmICMMethod;
+        public uint dmICMIntent;
+        public uint dmMediaType;
+        public uint dmDitherType;
+        public uint dmReserved1;
+        public uint dmReserved2;
+        public uint dmPanningWidth;
+        public uint dmPanningHeight;
+    }
+
+    public class DisplayInfo
+    {
+        public string DeviceName;
+        public string AdapterString;
+        public string AdapterId;
+        public string MonitorIds;
+        public string MonitorNames;
+        public bool Attached;
+        public bool Primary;
+        public int X;
+        public int Y;
+        public int Width;
+        public int Height;
+        public int Frequency;
+    }
+
+    public static class Native
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool EnumDisplayDevices(string lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool EnumDisplaySettingsEx(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int ChangeDisplaySettingsEx(string lpszDeviceName, ref DEVMODE lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
+
+        // Overload used to apply pending CDS_NORESET changes: ChangeDisplaySettingsEx(NULL, NULL, NULL, 0, NULL).
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "ChangeDisplaySettingsExW")]
+        public static extern int ChangeDisplaySettingsExNull(IntPtr lpszDeviceName, IntPtr lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+        [DllImport("user32.dll")]
+        public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] byte[] pathArray, ref uint numModeInfoArrayElements, [Out] byte[] modeInfoArray, IntPtr currentTopologyId);
+
+        [DllImport("user32.dll")]
+        public static extern int SetDisplayConfig(uint numPathArrayElements, byte[] pathArray, uint numModeInfoArrayElements, byte[] modeInfoArray, uint flags);
+
+        [DllImport("user32.dll")]
+        public static extern int DisplayConfigGetDeviceInfo([In, Out] byte[] requestPacket);
+    }
+
+    public static class Gdi
+    {
+        public const uint DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x1;
+        public const uint DISPLAY_DEVICE_PRIMARY_DEVICE = 0x4;
+        public const uint EDD_GET_DEVICE_INTERFACE_NAME = 0x1;
+        public const int ENUM_CURRENT_SETTINGS = -1;
+        public const uint DM_POSITION = 0x20;
+        public const uint DM_BITSPERPEL = 0x40000;
+        public const uint DM_PELSWIDTH = 0x80000;
+        public const uint DM_PELSHEIGHT = 0x100000;
+        public const uint DM_DISPLAYFREQUENCY = 0x400000;
+        public const uint CDS_UPDATEREGISTRY = 0x1;
+        public const uint CDS_TEST = 0x2;
+        public const uint CDS_SET_PRIMARY = 0x10;
+        public const uint CDS_NORESET = 0x10000000;
+
+        static DISPLAY_DEVICE NewDisplayDevice()
+        {
+            DISPLAY_DEVICE d = new DISPLAY_DEVICE();
+            d.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));
+            return d;
+        }
+
+        static DEVMODE NewDevMode()
+        {
+            DEVMODE m = new DEVMODE();
+            m.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODE));
+            m.dmDeviceName = "";
+            m.dmFormName = "";
+            return m;
+        }
+
+        public static List<DisplayInfo> GetDisplays()
+        {
+            List<DisplayInfo> result = new List<DisplayInfo>();
+            for (uint i = 0; ; i++)
+            {
+                DISPLAY_DEVICE adapter = NewDisplayDevice();
+                if (!Native.EnumDisplayDevices(null, i, ref adapter, 0)) break;
+
+                DisplayInfo info = new DisplayInfo();
+                info.DeviceName = adapter.DeviceName;
+                info.AdapterString = adapter.DeviceString;
+                info.AdapterId = adapter.DeviceID;
+                info.Attached = (((uint)adapter.StateFlags) & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+                info.Primary = (((uint)adapter.StateFlags) & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+
+                List<string> ids = new List<string>();
+                List<string> names = new List<string>();
+                for (uint j = 0; ; j++)
+                {
+                    DISPLAY_DEVICE mon = NewDisplayDevice();
+                    if (!Native.EnumDisplayDevices(adapter.DeviceName, j, ref mon, EDD_GET_DEVICE_INTERFACE_NAME)) break;
+                    ids.Add(mon.DeviceID);
+                    names.Add(mon.DeviceString);
+                }
+                info.MonitorIds = String.Join(";", ids.ToArray());
+                info.MonitorNames = String.Join(";", names.ToArray());
+
+                DEVMODE m = NewDevMode();
+                if (info.Attached && Native.EnumDisplaySettingsEx(adapter.DeviceName, ENUM_CURRENT_SETTINGS, ref m, 0))
+                {
+                    info.X = m.dmPositionX;
+                    info.Y = m.dmPositionY;
+                    info.Width = (int)m.dmPelsWidth;
+                    info.Height = (int)m.dmPelsHeight;
+                    info.Frequency = (int)m.dmDisplayFrequency;
+                }
+                result.Add(info);
+            }
+            return result;
+        }
+
+        public static List<string> GetModes(string deviceName)
+        {
+            List<string> modes = new List<string>();
+            for (int i = 0; ; i++)
+            {
+                DEVMODE m = NewDevMode();
+                if (!Native.EnumDisplaySettingsEx(deviceName, i, ref m, 0)) break;
+                string s = m.dmPelsWidth + "x" + m.dmPelsHeight + "@" + m.dmDisplayFrequency;
+                if (!modes.Contains(s)) modes.Add(s);
+            }
+            return modes;
+        }
+
+        // Returns a DISP_CHANGE_* code (0 = success). frequency <= 0 keeps the driver's choice.
+        public static int SetMode(string deviceName, int width, int height, int frequency, bool testOnly)
+        {
+            DEVMODE m = NewDevMode();
+            if (!Native.EnumDisplaySettingsEx(deviceName, ENUM_CURRENT_SETTINGS, ref m, 0))
+            {
+                m = NewDevMode();
+            }
+            m.dmPelsWidth = (uint)width;
+            m.dmPelsHeight = (uint)height;
+            m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+            if (frequency > 0)
+            {
+                m.dmDisplayFrequency = (uint)frequency;
+                m.dmFields |= DM_DISPLAYFREQUENCY;
+            }
+            uint flags = testOnly ? CDS_TEST : CDS_UPDATEREGISTRY;
+            return Native.ChangeDisplaySettingsEx(deviceName, ref m, IntPtr.Zero, flags, IntPtr.Zero);
+        }
+
+        // Makes deviceName the primary display by moving it to (0,0) and shifting every other
+        // attached display by the same offset, then applying all changes at once.
+        public static int SetPrimary(string deviceName)
+        {
+            DEVMODE target = NewDevMode();
+            if (!Native.EnumDisplaySettingsEx(deviceName, ENUM_CURRENT_SETTINGS, ref target, 0)) return -100;
+            int ox = target.dmPositionX;
+            int oy = target.dmPositionY;
+            int r;
+
+            foreach (DisplayInfo d in GetDisplays())
+            {
+                if (!d.Attached || String.Equals(d.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase)) continue;
+                DEVMODE m = NewDevMode();
+                if (!Native.EnumDisplaySettingsEx(d.DeviceName, ENUM_CURRENT_SETTINGS, ref m, 0)) continue;
+                m.dmFields = DM_POSITION;
+                m.dmPositionX = m.dmPositionX - ox;
+                m.dmPositionY = m.dmPositionY - oy;
+                r = Native.ChangeDisplaySettingsEx(d.DeviceName, ref m, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
+                if (r != 0) return r;
+            }
+
+            target.dmFields = DM_POSITION;
+            target.dmPositionX = 0;
+            target.dmPositionY = 0;
+            r = Native.ChangeDisplaySettingsEx(deviceName, ref target, IntPtr.Zero, CDS_SET_PRIMARY | CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
+            if (r != 0) return r;
+            return Native.ChangeDisplaySettingsExNull(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+        }
+    }
+
+    // Raw-buffer wrapper over the CCD (Connecting and Configuring Displays) API.
+    // DISPLAYCONFIG_PATH_INFO is 72 bytes, DISPLAYCONFIG_MODE_INFO is 64 bytes.
+    public class DisplayConfigSnapshot
+    {
+        public uint PathCount;
+        public uint ModeCount;
+        public byte[] Paths;
+        public byte[] Modes;
+    }
+
+    public static class Ccd
+    {
+        public const int PathSize = 72;
+        public const int ModeSize = 64;
+        public const uint QDC_ALL_PATHS = 0x1;
+        public const uint QDC_ONLY_ACTIVE_PATHS = 0x2;
+        public const uint SDC_TOPOLOGY_EXTEND = 0x4;
+        public const uint SDC_USE_DATABASE_CURRENT = 0xF;
+        public const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x20;
+        public const uint SDC_APPLY = 0x80;
+        public const uint SDC_SAVE_TO_DATABASE = 0x200;
+        public const uint SDC_ALLOW_CHANGES = 0x400;
+        public const uint DISPLAYCONFIG_PATH_ACTIVE = 0x1;
+        public const uint MODE_IDX_INVALID = 0xFFFFFFFF;
+        const int ERROR_INSUFFICIENT_BUFFER = 122;
+
+        public static DisplayConfigSnapshot Query(bool activeOnly)
+        {
+            uint flags = activeOnly ? QDC_ONLY_ACTIVE_PATHS : QDC_ALL_PATHS;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                uint np, nm;
+                int r = Native.GetDisplayConfigBufferSizes(flags, out np, out nm);
+                if (r != 0) throw new System.ComponentModel.Win32Exception(r, "GetDisplayConfigBufferSizes failed");
+                byte[] paths = new byte[np * PathSize];
+                byte[] modes = new byte[nm * ModeSize];
+                r = Native.QueryDisplayConfig(flags, ref np, paths, ref nm, modes, IntPtr.Zero);
+                if (r == ERROR_INSUFFICIENT_BUFFER) continue;
+                if (r != 0) throw new System.ComponentModel.Win32Exception(r, "QueryDisplayConfig failed");
+                DisplayConfigSnapshot s = new DisplayConfigSnapshot();
+                s.PathCount = np;
+                s.ModeCount = nm;
+                s.Paths = new byte[np * PathSize];
+                s.Modes = new byte[nm * ModeSize];
+                Array.Copy(paths, s.Paths, s.Paths.Length);
+                Array.Copy(modes, s.Modes, s.Modes.Length);
+                return s;
+            }
+            throw new InvalidOperationException("QueryDisplayConfig kept reporting an insufficient buffer");
+        }
+
+        // Returns a Win32 error code (0 = success).
+        public static int Apply(DisplayConfigSnapshot s, uint flags)
+        {
+            return Native.SetDisplayConfig(s.PathCount, s.Paths, s.ModeCount, s.Modes, flags);
+        }
+
+        // Applies a topology/database flag without supplying paths (e.g. SDC_TOPOLOGY_EXTEND | SDC_APPLY).
+        public static int ApplyTopology(uint flags)
+        {
+            return Native.SetDisplayConfig(0, null, 0, null, flags);
+        }
+
+        static string ReadWString(byte[] buf, int offset, int maxChars)
+        {
+            string s = Encoding.Unicode.GetString(buf, offset, maxChars * 2);
+            int nul = s.IndexOf('\0');
+            return nul >= 0 ? s.Substring(0, nul) : s;
+        }
+
+        static void WriteHeader(byte[] packet, uint type, byte[] paths, int luidOffset, int idOffset)
+        {
+            BitConverter.GetBytes(type).CopyTo(packet, 0);
+            BitConverter.GetBytes((uint)packet.Length).CopyTo(packet, 4);
+            Array.Copy(paths, luidOffset, packet, 8, 8);
+            Array.Copy(paths, idOffset, packet, 16, 4);
+        }
+
+        // DISPLAYCONFIG_SOURCE_DEVICE_NAME: header(20) + viewGdiDeviceName[32] = 84 bytes.
+        public static string GetSourceGdiName(DisplayConfigSnapshot s, int pathIndex)
+        {
+            int p = pathIndex * PathSize;
+            byte[] packet = new byte[84];
+            WriteHeader(packet, 1, s.Paths, p + 0, p + 8);
+            if (Native.DisplayConfigGetDeviceInfo(packet) != 0) return "";
+            return ReadWString(packet, 20, 32);
+        }
+
+        // DISPLAYCONFIG_TARGET_DEVICE_NAME: header(20) + flags(4) + tech(4) + ids(4) + connector(4)
+        //   + monitorFriendlyDeviceName[64] + monitorDevicePath[128] = 420 bytes.
+        public static string GetTargetDevicePath(DisplayConfigSnapshot s, int pathIndex)
+        {
+            byte[] packet = GetTargetPacket(s, pathIndex);
+            return packet == null ? "" : ReadWString(packet, 36 + 128, 128);
+        }
+
+        public static string GetTargetFriendlyName(DisplayConfigSnapshot s, int pathIndex)
+        {
+            byte[] packet = GetTargetPacket(s, pathIndex);
+            return packet == null ? "" : ReadWString(packet, 36, 64);
+        }
+
+        static byte[] GetTargetPacket(DisplayConfigSnapshot s, int pathIndex)
+        {
+            int p = pathIndex * PathSize;
+            byte[] packet = new byte[420];
+            WriteHeader(packet, 2, s.Paths, p + 20, p + 28);
+            if (Native.DisplayConfigGetDeviceInfo(packet) != 0) return null;
+            return packet;
+        }
+
+        public static bool IsPathActive(DisplayConfigSnapshot s, int pathIndex)
+        {
+            uint flags = BitConverter.ToUInt32(s.Paths, pathIndex * PathSize + 68);
+            return (flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+        }
+
+        public static void DeactivatePath(DisplayConfigSnapshot s, int pathIndex)
+        {
+            int p = pathIndex * PathSize;
+            uint flags = BitConverter.ToUInt32(s.Paths, p + 68) & ~DISPLAYCONFIG_PATH_ACTIVE;
+            BitConverter.GetBytes(flags).CopyTo(s.Paths, p + 68);
+            BitConverter.GetBytes(MODE_IDX_INVALID).CopyTo(s.Paths, p + 12); // sourceInfo.modeInfoIdx
+            BitConverter.GetBytes(MODE_IDX_INVALID).CopyTo(s.Paths, p + 32); // targetInfo.modeInfoIdx
+        }
+
+        // Moves the source mode referenced by a path to the given desktop position.
+        public static void SetSourcePosition(DisplayConfigSnapshot s, int pathIndex, int x, int y)
+        {
+            uint idx = BitConverter.ToUInt32(s.Paths, pathIndex * PathSize + 12);
+            if (idx == MODE_IDX_INVALID || idx >= s.ModeCount) return;
+            int m = (int)idx * ModeSize;
+            if (BitConverter.ToUInt32(s.Modes, m) != 1) return; // DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            BitConverter.GetBytes(x).CopyTo(s.Modes, m + 28);
+            BitConverter.GetBytes(y).CopyTo(s.Modes, m + 32);
+        }
+    }
+}
+'@
+}
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+function Initialize-VddLog {
+    param([Parameter(Mandatory)][string]$Path)
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    # Simple rotation: keep one previous log once the current one passes 1 MB.
+    if ((Test-Path -LiteralPath $Path) -and ((Get-Item -LiteralPath $Path).Length -gt 1MB)) {
+        Move-Item -LiteralPath $Path -Destination "$Path.1" -Force
+    }
+    $script:LogPath = $Path
+}
+
+function Write-VddLog {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Message,
+        [ValidateSet('INFO', 'WARN', 'ERROR', 'DEBUG')][string]$Level = 'INFO'
+    )
+    $line = '{0} [{1}] [pid {2}] {3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $Level, $PID, $Message
+    if ($script:LogPath) {
+        try { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 } catch { }
+    }
+    Write-Host $line
+}
+
+function Test-VddAdmin {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# ---------------------------------------------------------------------------
+# Virtual Display Driver configuration (vdd_settings.xml)
+# ---------------------------------------------------------------------------
+
+function Resolve-VddSettingsPath {
+    param([string]$Override)
+    if ($Override) { return $Override }
+    # The driver reads HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH (a folder) and
+    # falls back to C:\VirtualDisplayDriver when that value is absent.
+    $folder = 'C:\VirtualDisplayDriver'
+    try {
+        $value = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver' -Name 'VDDPATH' -ErrorAction Stop
+        if ($value.VDDPATH) { $folder = $value.VDDPATH }
+    } catch { }
+    return (Join-Path $folder 'vdd_settings.xml')
+}
+
+function Save-VddXml {
+    param([xml]$Document, [string]$Path)
+    $settings = New-Object System.Xml.XmlWriterSettings
+    $settings.Indent = $true
+    $settings.IndentChars = '    '
+    $settings.Encoding = New-Object System.Text.UTF8Encoding($false)
+    $tmp = "$Path.tmp"
+    $writer = [System.Xml.XmlWriter]::Create($tmp, $settings)
+    try { $Document.Save($writer) } finally { $writer.Close() }
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+# Ensures vdd_settings.xml offers WIDTHxHEIGHT@REFRESH. Returns $true when the file was changed
+# (the driver only reads the file when it starts, so a change requires a device restart).
+function Set-VddModeAvailable {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][int]$Width,
+        [Parameter(Mandatory)][int]$Height,
+        [Parameter(Mandatory)][double]$RefreshRate
+    )
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Virtual Display Driver settings file not found: $Path (pass -VddSettingsPath if it lives elsewhere)"
+    }
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.PreserveWhitespace = $false
+    $doc.Load($Path)
+    $root = $doc.SelectSingleNode('/vdd_settings')
+    if ($null -eq $root) { throw "Unexpected format in ${Path}: no <vdd_settings> root element" }
+
+    $globalRates = @()
+    foreach ($node in $root.SelectNodes('global/g_refresh_rate')) {
+        $v = 0.0
+        if ([double]::TryParse($node.InnerText.Trim(), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { $globalRates += $v }
+    }
+
+    $resolutions = $root.SelectSingleNode('resolutions')
+    $sizeListed = $false
+    if ($null -ne $resolutions) {
+        foreach ($res in $resolutions.SelectNodes('resolution')) {
+            $w = $res.SelectSingleNode('width'); $h = $res.SelectSingleNode('height'); $r = $res.SelectSingleNode('refresh_rate')
+            if ($null -eq $w -or $null -eq $h) { continue }
+            if ([int]$w.InnerText.Trim() -ne $Width -or [int]$h.InnerText.Trim() -ne $Height) { continue }
+            $sizeListed = $true
+            if ($null -ne $r) {
+                $rate = [double]::Parse($r.InnerText.Trim(), [Globalization.CultureInfo]::InvariantCulture)
+                if ([math]::Abs($rate - $RefreshRate) -lt 0.01) {
+                    Write-VddLog "Mode ${Width}x${Height}@${RefreshRate} already listed in $Path"
+                    return $false
+                }
+            }
+        }
+    }
+    # The driver combines every <g_refresh_rate> with every listed resolution (integer rates only).
+    if ($sizeListed) {
+        foreach ($g in $globalRates) {
+            if ([math]::Abs($g - $RefreshRate) -lt 0.01) {
+                Write-VddLog "Mode ${Width}x${Height} listed and ${RefreshRate} Hz is a global refresh rate in $Path"
+                return $false
+            }
+        }
+    }
+
+    $backup = "$Path.sunshine-backup"
+    if (-not (Test-Path -LiteralPath $backup)) {
+        Copy-Item -LiteralPath $Path -Destination $backup
+        Write-VddLog "Backed up original driver settings to $backup"
+    }
+    if ($null -eq $resolutions) {
+        $resolutions = $doc.CreateElement('resolutions')
+        [void]$root.AppendChild($resolutions)
+    }
+    $entry = $doc.CreateElement('resolution')
+    foreach ($pair in @(@('width', "$Width"), @('height', "$Height"), @('refresh_rate', $RefreshRate.ToString([Globalization.CultureInfo]::InvariantCulture)))) {
+        $el = $doc.CreateElement($pair[0])
+        $el.InnerText = $pair[1]
+        [void]$entry.AppendChild($el)
+    }
+    [void]$resolutions.AppendChild($entry)
+    Save-VddXml -Document $doc -Path $Path
+    Write-VddLog "Added mode ${Width}x${Height}@${RefreshRate} to $Path"
+    return $true
+}
+
+# ---------------------------------------------------------------------------
+# PnP device (the driver's adapter)
+# ---------------------------------------------------------------------------
+
+function Get-VddDevice {
+    param([string[]]$HardwareIds, [string[]]$FriendlyNames)
+    $all = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue)
+    $found = @($all | Where-Object {
+            $dev = $_
+            $byHwid = $false
+            foreach ($id in $HardwareIds) { if (@($dev.HardwareID) -contains $id) { $byHwid = $true } }
+            $byHwid -or ($FriendlyNames -contains $dev.FriendlyName)
+        })
+    if ($found.Count -eq 0) {
+        throw ("Virtual Display Driver device not found (hardware IDs: {0}; names: {1}). Display-class devices present: {2}" -f
+            ($HardwareIds -join ', '), ($FriendlyNames -join ', '), (($all | ForEach-Object { "$($_.FriendlyName) [$($_.InstanceId)]" }) -join '; '))
+    }
+    if ($found.Count -gt 1) {
+        Write-VddLog ("Multiple matching devices found, using the first: {0}" -f (($found | ForEach-Object { $_.InstanceId }) -join ', ')) 'WARN'
+    }
+    return $found[0]
+}
+
+function Test-VddDeviceEnabled {
+    param([Parameter(Mandatory)][string]$InstanceId)
+    $dev = Get-PnpDevice -InstanceId $InstanceId -ErrorAction Stop
+    return ($dev.Status -eq 'OK')
+}
+
+function Enable-VddDevice {
+    param([Parameter(Mandatory)][string]$InstanceId)
+    Write-VddLog "Enabling device $InstanceId"
+    Enable-PnpDevice -InstanceId $InstanceId -Confirm:$false -ErrorAction Stop
+}
+
+function Disable-VddDevice {
+    param([Parameter(Mandatory)][string]$InstanceId)
+    Write-VddLog "Disabling device $InstanceId"
+    Disable-PnpDevice -InstanceId $InstanceId -Confirm:$false -ErrorAction Stop
+}
+
+# ---------------------------------------------------------------------------
+# Displays
+# ---------------------------------------------------------------------------
+
+function Get-VddDisplays {
+    return @([SunshineVdd.Gdi]::GetDisplays())
+}
+
+function Format-VddDisplay {
+    param($Display)
+    $state = @()
+    if ($Display.Attached) { $state += 'attached' } else { $state += 'detached' }
+    if ($Display.Primary) { $state += 'primary' }
+    return ('{0} "{1}" [{2}] {3}x{4}@{5} at ({6},{7}) monitors="{8}"' -f $Display.DeviceName, $Display.AdapterString,
+        ($state -join ','), $Display.Width, $Display.Height, $Display.Frequency, $Display.X, $Display.Y, $Display.MonitorIds)
+}
+
+function Test-VddIsVirtualDisplay {
+    param($Display, [string[]]$AdapterNames, [string]$MonitorIdPattern)
+    if ($AdapterNames -contains $Display.AdapterString) { return $true }
+    if ($MonitorIdPattern -and $Display.MonitorIds -and ($Display.MonitorIds -like "*$MonitorIdPattern*")) { return $true }
+    return $false
+}
+
+function Write-VddDisplayList {
+    param([string]$Title)
+    Write-VddLog $Title
+    foreach ($d in Get-VddDisplays) {
+        if ($d.Attached -or $d.MonitorIds) { Write-VddLog ('  ' + (Format-VddDisplay $d)) }
+    }
+}
+
+function ConvertTo-VddSnapshotRecord {
+    param([Parameter(Mandatory)]$Snapshot)
+    return [ordered]@{
+        PathCount = $Snapshot.PathCount
+        ModeCount = $Snapshot.ModeCount
+        Paths     = [Convert]::ToBase64String($Snapshot.Paths)
+        Modes     = [Convert]::ToBase64String($Snapshot.Modes)
+    }
+}
+
+function ConvertFrom-VddSnapshotRecord {
+    param([Parameter(Mandatory)]$Record)
+    $s = New-Object SunshineVdd.DisplayConfigSnapshot
+    $s.PathCount = [uint32]$Record.PathCount
+    $s.ModeCount = [uint32]$Record.ModeCount
+    $s.Paths = [Convert]::FromBase64String($Record.Paths)
+    $s.Modes = [Convert]::FromBase64String($Record.Modes)
+    return $s
+}
+
+# Restores a saved CCD snapshot and records it in the Windows display database.
+function Restore-VddDisplayConfig {
+    param([Parameter(Mandatory)]$Snapshot)
+    $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor
+    [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
+    $r = [SunshineVdd.Ccd]::Apply($Snapshot, $flags)
+    if ($r -ne 0) {
+        Write-VddLog "SetDisplayConfig(saved layout) failed with Win32 error $r" 'WARN'
+        return $false
+    }
+    Write-VddLog 'Restored saved display layout'
+    return $true
+}
+
+# Asks Windows to apply the last layout it remembers for the displays that are connected now.
+function Restore-VddDisplayDatabase {
+    $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_DATABASE_CURRENT
+    $r = [SunshineVdd.Ccd]::ApplyTopology($flags)
+    if ($r -ne 0) {
+        Write-VddLog "SetDisplayConfig(database current) failed with Win32 error $r; trying extend topology" 'WARN'
+        $r = [SunshineVdd.Ccd]::ApplyTopology([SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_TOPOLOGY_EXTEND)
+        if ($r -ne 0) {
+            Write-VddLog "SetDisplayConfig(extend) failed with Win32 error $r" 'ERROR'
+            return $false
+        }
+    }
+    Write-VddLog 'Applied the Windows display database layout for the connected displays'
+    return $true
+}
+
+# Deactivates every active path except the one driving $KeepGdiName.
+function Disable-VddOtherDisplays {
+    param([Parameter(Mandatory)][string]$KeepGdiName)
+    $s = [SunshineVdd.Ccd]::Query($true)
+    $kept = $false
+    for ($i = 0; $i -lt $s.PathCount; $i++) {
+        if (-not [SunshineVdd.Ccd]::IsPathActive($s, $i)) { continue }
+        $gdi = [SunshineVdd.Ccd]::GetSourceGdiName($s, $i)
+        $name = [SunshineVdd.Ccd]::GetTargetFriendlyName($s, $i)
+        if ($gdi -ieq $KeepGdiName -and -not $kept) {
+            [SunshineVdd.Ccd]::SetSourcePosition($s, $i, 0, 0)
+            $kept = $true
+            Write-VddLog "Keeping $gdi ($name) active"
+        } else {
+            [SunshineVdd.Ccd]::DeactivatePath($s, $i)
+            Write-VddLog "Deactivating $gdi ($name)"
+        }
+    }
+    if (-not $kept) { throw "Virtual display $KeepGdiName has no active path; refusing to deactivate the other displays" }
+    $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
+    $r = [SunshineVdd.Ccd]::Apply($s, $flags)
+    if ($r -ne 0) { throw "SetDisplayConfig(deactivate other displays) failed with Win32 error $r" }
+}
+
+function Get-VddDispChangeText {
+    param([int]$Code)
+    switch ($Code) {
+        0 { 'DISP_CHANGE_SUCCESSFUL' }
+        1 { 'DISP_CHANGE_RESTART' }
+        -1 { 'DISP_CHANGE_FAILED' }
+        -2 { 'DISP_CHANGE_BADMODE' }
+        -3 { 'DISP_CHANGE_NOTUPDATED' }
+        -4 { 'DISP_CHANGE_BADFLAGS' }
+        -5 { 'DISP_CHANGE_BADPARAM' }
+        -6 { 'DISP_CHANGE_BADDUALVIEW' }
+        -100 { 'could not read current display settings' }
+        default { "code $Code" }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# State file
+# ---------------------------------------------------------------------------
+
+function Get-VddStatePath {
+    param([Parameter(Mandatory)][string]$StateDirectory)
+    return (Join-Path $StateDirectory 'state.json')
+}
+
+function Read-VddState {
+    param([Parameter(Mandatory)][string]$StateDirectory)
+    $path = Get-VddStatePath $StateDirectory
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json)
+}
+
+function Write-VddState {
+    param([Parameter(Mandatory)][string]$StateDirectory, [Parameter(Mandatory)]$State)
+    if (-not (Test-Path -LiteralPath $StateDirectory)) { New-Item -ItemType Directory -Path $StateDirectory -Force | Out-Null }
+    $path = Get-VddStatePath $StateDirectory
+    $json = $State | ConvertTo-Json -Depth 6
+    [IO.File]::WriteAllText("$path.tmp", $json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath "$path.tmp" -Destination $path -Force
+}
+
+function Remove-VddState {
+    param([Parameter(Mandatory)][string]$StateDirectory)
+    $path = Get-VddStatePath $StateDirectory
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+}
+
+Export-ModuleMember -Function *-Vdd*

@@ -1,0 +1,232 @@
+# sunshine-custom-displays
+
+Sunshine prep-command scripts for Windows. When a Moonlight client connects, they switch the host
+to a [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) monitor
+that uses the client's own resolution and refresh rate. When the session ends, they restore your
+normal monitor setup.
+
+Streaming from an iPad then fills the iPad screen (4:3, for example 2732x2048) instead of showing
+the PC monitor's 16:9 picture with black bars.
+
+> **Status:** these scripts have not yet been tested on real hardware. Please open an issue with
+> the log file (see [Troubleshooting](#troubleshooting)) if something goes wrong.
+
+## Quickstart
+
+1. **Install Virtual Display Driver** from its
+   [latest release](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest)
+   (Virtual Driver Control or the driver-only zip). Check that **Virtual Display Driver** appears
+   under **Device Manager > Display adapters**.
+2. **Run the installer** in PowerShell. It asks for administrator rights once:
+
+   ```powershell
+   irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1 | iex
+   ```
+
+   It copies the scripts to `C:\ProgramData\SunshineVirtualDisplay`, adds the do/undo prep
+   command to Sunshine's `sunshine.conf` (keeping your other prep commands and saving a backup),
+   and restarts the Sunshine service.
+3. **Connect from the iPad.** In Moonlight's settings, set the resolution to the iPad's native
+   resolution and choose a frame rate. Then start any app. The host switches to a virtual display
+   with that exact mode and streams it.
+4. **Quit the session** (in Moonlight, long-press the app and choose **Quit**) to return to your
+   normal displays.
+
+To also turn off the physical monitors while streaming, run the installer with
+`-DisablePhysicalDisplays`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -DisablePhysicalDisplays
+```
+
+## How it works
+
+Sunshine runs *global prep commands* around every app it streams. It runs the **do** command
+before the stream starts and the **undo** command when the app is closed or the last session ends.
+It passes the client's requested mode in the `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`
+and `SUNSHINE_CLIENT_FPS` environment variables.
+
+`Connect-VirtualDisplay.ps1` (do):
+
+1. Saves the current display layout (through Windows' `QueryDisplayConfig`) and whether the
+   driver's device was enabled to `C:\ProgramData\SunshineVirtualDisplay\state\state.json`.
+2. Adds `WIDTHxHEIGHT@FPS` to the driver's `vdd_settings.xml` if that mode is missing. The driver
+   reads this file only when it starts, so if the file changes the script restarts the device.
+3. Enables the **Virtual Display Driver** device, then waits for its monitor to join the desktop.
+4. Sets the virtual monitor to the requested mode (`ChangeDisplaySettingsEx`) and makes it the
+   primary display, so Sunshine captures it.
+5. With `-DisablePhysicalDisplays`, turns off every other display (`SetDisplayConfig`).
+
+If any step fails, the script puts the saved layout back and disables the device again if it
+was disabled before, so the physical monitor stays usable. It then exits with code 1, so Sunshine
+cancels the launch. You can use `-ContinueOnError` to stream the physical display instead.
+
+`Disconnect-VirtualDisplay.ps1` (undo) restores the saved layout and disables the device again if
+it was disabled before the stream. If the saved layout can no longer be applied (adapter IDs change
+after a reboot), Windows applies the layout it remembers for the displays that are still connected.
+With the virtual display gone, that is your normal desktop.
+
+The scripts use only built-in Windows APIs (`user32` display functions through `Add-Type`) and
+the built-in `PnpDevice` PowerShell module. They need no third-party tools and work in Windows
+PowerShell 5.1 and PowerShell 7.
+
+## Prerequisites
+
+- Windows 10 or 11 with [Sunshine](https://github.com/LizardByte/Sunshine) installed as a service
+  (the default installer setup).
+- [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) installed.
+  The scripts find it by hardware ID `Root\MttVDD` or the device name **Virtual Display Driver**
+  and read its settings from `C:\VirtualDisplayDriver\vdd_settings.xml`. If the registry value
+  `HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH` is set, they use the folder it names
+  instead, as the driver does.
+- The driver device can start out enabled or disabled. The scripts put it back in whichever state
+  it was in before. If it is disabled before streaming, Windows only sees the virtual monitor
+  during a stream.
+- In Sunshine, leave the capture display **unset** (`output_name`), so Sunshine streams the primary
+  display. Leave the display device options off (`dd_configuration_option = disabled`, the default)
+  so they don't change the display configuration that the scripts just set up.
+
+## Installation
+
+### One-liner (recommended)
+
+```powershell
+irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1 | iex
+```
+
+Running it again updates the scripts and the prep-command entry without adding a second one.
+Installer options (use the `& ([scriptblock]::Create((irm ...)))` form shown above to pass them):
+
+| Option | Effect |
+| --- | --- |
+| `-DisablePhysicalDisplays` | Adds `-DisablePhysicalDisplays` to the do command. |
+| `-SunshineConfigPath <path>` | Path to `sunshine.conf`. By default the installer finds it from the `SunshineService` install folder, then tries `C:\Program Files\Sunshine\config\sunshine.conf`. |
+| `-Ref <branch/tag/commit>` | Downloads the scripts from a specific version (default `main`). |
+| `-InstallDirectory <path>` | Folder for the scripts (default `C:\ProgramData\SunshineVirtualDisplay`). |
+| `-NoServiceRestart` | Skips restarting Sunshine. You need to restart it yourself afterwards. |
+| `-Uninstall` | Removes the setup (see [Uninstall](#uninstall)). |
+
+The installer recognises its own entry by the script names `Connect-VirtualDisplay.ps1` and
+`Disconnect-VirtualDisplay.ps1` and never edits other `global_prep_cmd` entries. Before every
+change it saves a timestamped backup as `sunshine.conf.bak-YYYYMMDD-HHMMSS` next to the original.
+
+### Manual
+
+1. Copy `scripts\SunshineVdd.psm1`, `scripts\Connect-VirtualDisplay.ps1` and
+   `scripts\Disconnect-VirtualDisplay.ps1` into one folder, for example
+   `C:\ProgramData\SunshineVirtualDisplay`. If you downloaded them in a browser, run
+   `Get-ChildItem C:\ProgramData\SunshineVirtualDisplay | Unblock-File`.
+2. Open the Sunshine web UI (`https://localhost:47990`) and go to **Configuration > General**.
+   Under **Command Preparations**, click **Add** and enter:
+   - **Do command:**
+     `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\ProgramData\SunshineVirtualDisplay\Connect-VirtualDisplay.ps1"`
+   - **Undo command:**
+     `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\ProgramData\SunshineVirtualDisplay\Disconnect-VirtualDisplay.ps1"`
+   - Tick **Run as administrator** (`elevated`). The scripts need it to enable and disable the
+     driver device and to edit `vdd_settings.xml`. Sunshine starts elevated commands in your
+     desktop session without a UAC prompt.
+3. Click **Save**, then **Apply** (or restart Sunshine).
+
+The same entry written directly in `sunshine.conf` looks like this:
+
+```ini
+global_prep_cmd = [{"do":"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"C:\\ProgramData\\SunshineVirtualDisplay\\Connect-VirtualDisplay.ps1\"","elevated":true,"undo":"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"C:\\ProgramData\\SunshineVirtualDisplay\\Disconnect-VirtualDisplay.ps1\""}]
+```
+
+### Script parameters
+
+Add these parameters to the do or undo command line after the script path.
+
+`Connect-VirtualDisplay.ps1`:
+
+| Parameter | Default | Purpose |
+| --- | --- | --- |
+| `-DisablePhysicalDisplays` | off | Turn off every display except the virtual one while streaming. |
+| `-ContinueOnError` | off | After a failed setup (which is rolled back), exit 0 so Sunshine streams the physical display instead of cancelling the launch. |
+| `-Width`, `-Height`, `-RefreshRate` | from `SUNSHINE_CLIENT_*` | Set the mode by hand, for testing. |
+| `-VddSettingsPath` | registry `VDDPATH`, else `C:\VirtualDisplayDriver\vdd_settings.xml` | Driver settings file. |
+| `-DeviceHardwareId` | `Root\MttVDD` | How to find the driver's device. |
+| `-DeviceFriendlyName` | `Virtual Display Driver`, `IddSampleDriver Device HDR` | Device Manager names to look for, if the hardware ID doesn't match. |
+| `-AdapterName` | same as above | Adapter name Windows reports for the virtual display. |
+| `-MonitorIdPattern` | `MTT1337` | Text in the virtual monitor's ID (from the driver's built-in EDID). Change it if you use a custom EDID. |
+| `-DisplayWaitSeconds` | `20` | How long to wait for the virtual monitor after enabling the driver. |
+| `-StateDirectory`, `-LogPath` | under `C:\ProgramData\SunshineVirtualDisplay` | Where the state file and log go. |
+
+`Disconnect-VirtualDisplay.ps1`:
+
+| Parameter | Purpose |
+| --- | --- |
+| `-KeepDriverEnabled` | Leave the driver's device enabled after restoring the layout. |
+| `-DisableDriver` | Disable the driver's device even when no saved state exists. Use this to recover if the state file was lost. |
+| `-DeviceHardwareId`, `-DeviceFriendlyName`, `-StateDirectory`, `-LogPath` | Same as for the connect script. |
+
+## Testing
+
+Run these from an **elevated** PowerShell window on the host, with Sunshine idle:
+
+```powershell
+cd C:\ProgramData\SunshineVirtualDisplay
+# Switch to an iPad Pro 12.9" mode at 60 Hz
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Connect-VirtualDisplay.ps1 -Width 2732 -Height 2048 -RefreshRate 60
+# ...the virtual display should now be primary at 2732x2048...
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Disconnect-VirtualDisplay.ps1
+```
+
+If you run the test from a Remote Desktop session, the result won't match a real stream, because
+RDP replaces the console displays. Run it at the machine, or through Sunshine itself.
+
+Then test through Sunshine: connect from Moonlight, start an app, check that the stream fills the
+iPad, quit the app, and check that the normal monitors come back.
+
+## Troubleshooting
+
+- **Log file:** `C:\ProgramData\SunshineVirtualDisplay\logs\sunshine-vdd.log`. Each run logs the
+  requested mode, the driver device and its status, the display list before and after each change,
+  and the Windows error code of any failed call. The previous log is kept as `sunshine-vdd.log.1`.
+  Sunshine's own log (**Troubleshooting** page in the web UI) shows whether the prep command ran and
+  what exit code it returned.
+- **"Administrator rights are required":** turn on **Run as administrator** for the prep command.
+- **"Virtual Display Driver device not found":** the log lists every Display-class device it found.
+  Pass the right name or hardware ID with `-DeviceFriendlyName` or `-DeviceHardwareId`.
+- **"settings file not found":** pass `-VddSettingsPath` with the full path to `vdd_settings.xml`.
+- **"did not appear on the desktop":** open **Settings > System > Display** during a stream. Make
+  sure the virtual display isn't set to *Disconnect this display*, then increase
+  `-DisplayWaitSeconds`.
+- **Mode rejected:** the log lists the modes the virtual monitor offers. Confirm that the mode was
+  added to `vdd_settings.xml`. Virtual Driver Control can rewrite that file, so re-add the mode there
+  or let the script add it again.
+- **Stream shows the wrong screen:** clear Sunshine's `output_name` (capture display) so it captures
+  the primary display, and keep `dd_configuration_option` disabled.
+- **Text is tiny or huge on the iPad:** Windows picks a scale for the new monitor. Change it once in
+  **Settings > System > Display** while streaming; Windows remembers it for that monitor.
+- **The normal layout didn't come back:** first check that the session was actually quit, because
+  disconnecting without quitting leaves the app running and the undo command doesn't run. To recover
+  by hand, run `Disconnect-VirtualDisplay.ps1 -DisableDriver` from an elevated PowerShell window,
+  or press **Win+P** and choose **PC screen only**.
+- **The physical monitor stays black:** as a last resort, disable **Virtual Display Driver** in
+  **Device Manager > Display adapters** (in Safe Mode if needed) and restart.
+
+## Uninstall
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -Uninstall
+```
+
+This command:
+
+1. Restores the normal displays if a session is still recorded.
+2. Removes only this project's `global_prep_cmd` entry (after backing up `sunshine.conf`) and
+   restarts Sunshine.
+3. Deletes the scripts and state, but keeps the logs.
+
+Modes added to `vdd_settings.xml` stay in place. The original file is saved next to it as
+`vdd_settings.xml.sunshine-backup`.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `install.ps1` | One-line installer and uninstaller. |
+| `scripts/Connect-VirtualDisplay.ps1` | Sunshine do command. |
+| `scripts/Disconnect-VirtualDisplay.ps1` | Sunshine undo command. |
+| `scripts/SunshineVdd.psm1` | Shared helpers: Windows display API wrappers, driver settings, logging, and state. |
