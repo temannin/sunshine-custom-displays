@@ -156,8 +156,8 @@ function Invoke-Rollback {
 }
 
 Write-VddLog '===== Connect-VirtualDisplay start ====='
-Write-VddLog ("User={0}\{1} Admin={2} PS={3} SUNSHINE_CLIENT_WIDTH={4} SUNSHINE_CLIENT_HEIGHT={5} SUNSHINE_CLIENT_FPS={6}" -f
-    $env:USERDOMAIN, $env:USERNAME, (Test-VddAdmin), $PSVersionTable.PSVersion, $env:SUNSHINE_CLIENT_WIDTH, $env:SUNSHINE_CLIENT_HEIGHT, $env:SUNSHINE_CLIENT_FPS)
+Write-VddLog ("User={0}\{1} Admin={2} PS={3}" -f $env:USERDOMAIN, $env:USERNAME, (Test-VddAdmin), $PSVersionTable.PSVersion)
+try { Write-VddSunshineEnvironment } catch { Write-VddLog "Could not log the Sunshine environment: $($_.Exception.Message)" 'WARN' }
 try { Write-VddDesktopAccess } catch { Write-VddLog "Could not check desktop access: $($_.Exception.Message)" 'WARN' }
 
 $state = $null
@@ -167,7 +167,9 @@ try {
     $h = [int](Read-ClientValue 'SUNSHINE_CLIENT_HEIGHT' $Height)
     $fps = [double](Read-ClientValue 'SUNSHINE_CLIENT_FPS' $RefreshRate)
     $hz = [int][math]::Round($fps)
-    Write-VddLog "Requested mode: ${w}x${h}@${fps}"
+    $client = $env:SUNSHINE_CLIENT_NAME
+    if (-not $client) { $client = 'unnamed client' }
+    Write-VddLog "Mode requested by ${client}: ${w}x${h}@${fps}"
 
     if (-not (Test-VddAdmin)) {
         throw 'Administrator rights are required (enable "elevated" on the Sunshine prep command)'
