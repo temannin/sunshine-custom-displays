@@ -34,10 +34,13 @@ the PC monitor's 16:9 picture with black bars.
    Just closing the stream on the iPad only disconnects. The app keeps running on the host and the
    virtual display stays on. See [Ending the session](#ending-the-session).
 
-To also turn off the physical monitors while streaming, run the installer with
-`-DisablePhysicalDisplays`:
+By default the physical monitors stay on while streaming. To turn them off, run the installer with
+one of these options (see [Physical monitors while streaming](#physical-monitors-while-streaming)):
 
 ```powershell
+# Keep one physical monitor on (the least demanding one) and turn the others off
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -KeepOnePhysicalDisplay
+# Turn every physical monitor off
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -DisablePhysicalDisplays
 ```
 
@@ -58,7 +61,9 @@ when an app is launched and the **undo** command when that app is quit (see
 3. Enables the **Virtual Display Driver** device, then waits for its monitor to join the desktop.
 4. Sets the virtual monitor to the requested mode (`ChangeDisplaySettingsEx`) and makes it the
    primary display, so Sunshine captures it.
-5. With `-DisablePhysicalDisplays`, turns off every other display (`SetDisplayConfig`).
+5. With `-DisablePhysicalDisplays`, turns off every other display. With `-KeepOnePhysicalDisplay`,
+   turns off every physical display but one (`SetDisplayConfig`). See
+   [Physical monitors while streaming](#physical-monitors-while-streaming).
 6. Sets the virtual display's Windows scaling to suit the client's resolution, for example 200% for
    an iPad (see [Display scaling](#display-scaling)).
 
@@ -82,8 +87,9 @@ scale Windows chose.
    longer connected are left out.
 4. If that fails, Windows applies the layout it remembers for the displays that are still
    connected. With the virtual display gone, that is your normal desktop.
-5. Checks the result: no virtual display is left on the desktop, and the monitor that was primary
-   before the stream is primary again.
+5. Checks the result: no virtual display is left on the desktop, the monitor that was primary
+   before the stream is primary again, and every monitor that the connect script turned off (and
+   that is still connected) is back on.
 
 If Windows denies a layout change with `ERROR_ACCESS_DENIED` (error 5), the script retries for up
 to `-DesktopAccessWaitSeconds` (default 30). That error means the script can't reach the active
@@ -119,6 +125,57 @@ app when the stream ends. To end the session:
 
 If you're away from the iPad, use **Force Close** on the **Troubleshooting** page of the Sunshine web
 UI (`https://localhost:47990`), or restart the Sunshine service.
+
+## Physical monitors while streaming
+
+Without options, the connect script leaves every physical monitor on; the virtual display is
+added next to them and becomes the primary display. Two options turn physical monitors off for
+the stream. They can't be combined: the installer and the connect script stop with an error if
+both are given.
+
+- `-KeepOnePhysicalDisplay` keeps exactly one physical monitor on and turns the others off. By
+  default it keeps the **least demanding** monitor: the one with the lowest pixel rate (width x
+  height x refresh rate of its current mode). If two monitors tie, the one whose monitor device
+  path sorts first is kept, so the choice is always the same. The log lists every active monitor
+  with these numbers and says which one was kept and why. For example, with a 1920x1080 monitor at
+  59 Hz and a 2560x1440 monitor at 144 Hz, the first one (122,342,400 px/s against 530,841,600
+  px/s) stays on.
+
+  The kept monitor keeps its mode (resolution and refresh rate). It is moved right next to the
+  virtual display, on the side it was on, with the top edges aligned, so the mouse can always reach
+  it. The virtual display stays primary.
+
+  To choose the monitor yourself, add `-PhysicalDisplayToKeep <name>` (this implies
+  `-KeepOnePhysicalDisplay`). The name is matched, ignoring case, against each monitor's ID (the
+  manufacturer and product code from its EDID, such as `DELA0A3`), its monitor device path, its
+  friendly name (as shown in **Settings > System > Display > Advanced display**), or its Windows
+  name (`\\.\DISPLAY2`). Wildcards work (`DEL*`). The log line
+  `Active physical displays, least demanding first` shows these values for each monitor. If no
+  connected, active monitor matches, the script logs a warning and keeps the least demanding one.
+
+  ```powershell
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -PhysicalDisplayToKeep DELA0A3
+  ```
+
+  This avoids the lockout that `-DisablePhysicalDisplays` can cause: if the layout isn't restored
+  after the stream, one monitor is still on and usable at the PC.
+- `-DisablePhysicalDisplays` turns off every display except the virtual one. If the restore then
+  fails, every physical monitor stays dark until you recover.
+
+The disconnect script turns every monitor that was switched off back on: they are all part of the
+layout saved when the stream started, which it restores. It also checks that each of them is on
+again, and exits with code 1 (keeping the saved state for a retry) if one is still off.
+
+If the monitors don't come back:
+
+- Use **Force Close** on the **Troubleshooting** page of the Sunshine web UI
+  (`https://localhost:47990`, reachable from another device on your network) to end the session,
+  which runs the undo command again.
+- At the PC, even with no picture, press **Win+X**, then **A** (and **Alt+Y** for the UAC prompt) to
+  open an elevated terminal, then type
+  `& "$env:ProgramData\SunshineVirtualDisplay\Disconnect-VirtualDisplay.ps1" -DisableDriver` and
+  press **Enter**. **Win+P** and choosing **PC screen only** also brings back the physical
+  monitors.
 
 ## Display scaling
 
@@ -199,6 +256,8 @@ Installer options (use the `& ([scriptblock]::Create((irm ...)))` form shown abo
 | Option | Effect |
 | --- | --- |
 | `-DisablePhysicalDisplays` | Adds `-DisablePhysicalDisplays` to the do command. |
+| `-KeepOnePhysicalDisplay` | Adds `-KeepOnePhysicalDisplay` to the do command. Can't be combined with `-DisablePhysicalDisplays`. |
+| `-PhysicalDisplayToKeep <name>` | Adds `-KeepOnePhysicalDisplay -PhysicalDisplayToKeep "<name>"` to the do command. |
 | `-SunshineConfigPath <path>` | Path to `sunshine.conf`. By default the installer finds it from the `SunshineService` install folder, then tries `C:\Program Files\Sunshine\config\sunshine.conf`. |
 | `-Ref <branch/tag/commit>` | Downloads the scripts from a specific version (default `main`). |
 | `-InstallDirectory <path>` | Folder for the scripts (default `C:\ProgramData\SunshineVirtualDisplay`). |
@@ -241,6 +300,8 @@ Add these parameters to the do or undo command line after the script path.
 | Parameter | Default | Purpose |
 | --- | --- | --- |
 | `-DisablePhysicalDisplays` | off | Turn off every display except the virtual one while streaming. |
+| `-KeepOnePhysicalDisplay` | off | Keep one physical display on (the least demanding one) and turn the others off while streaming. Can't be combined with `-DisablePhysicalDisplays`. See [Physical monitors while streaming](#physical-monitors-while-streaming). |
+| `-PhysicalDisplayToKeep <name>` | least demanding | The physical display to keep on: monitor ID (such as `DELA0A3`), device path, friendly name or `\\.\DISPLAYn` name. Implies `-KeepOnePhysicalDisplay`. |
 | `-ContinueOnError` | off | After a failed setup (which is rolled back), exit 0 so Sunshine streams the physical display instead of cancelling the launch. |
 | `-Scale <percent>` | from `scaling.json` | Use this scale (for example `200`) instead of the rules. |
 | `-NoScaling` | off | Leave Windows scaling alone. |

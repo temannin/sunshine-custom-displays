@@ -1072,28 +1072,121 @@ function Set-VddPrimaryDisplay {
     }
 }
 
-# Deactivates every active path except the one driving $KeepGdiName.
+# EDID-style monitor ID (manufacturer + product code, e.g. DELA0A3) from a monitor device path
+# such as \\?\DISPLAY#DELA0A3#5&1a2b3c&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}.
+function Get-VddMonitorIdFromPath {
+    param([string]$DevicePath)
+    if (-not $DevicePath) { return '' }
+    $parts = $DevicePath -split '#'
+    if ($parts.Count -ge 2) { return $parts[1] }
+    return ''
+}
+
+# Every active physical display (any active path not driven by $VirtualGdiName), with its current
+# mode and pixel rate (width x height x refresh rate), sorted least demanding first. Ties are
+# broken by monitor device path so the order never depends on enumeration order.
+function Get-VddPhysicalDisplayCandidates {
+    param([Parameter(Mandatory)][string]$VirtualGdiName, [string]$MonitorIdPattern)
+    $s = [SunshineVdd.Ccd]::Query($true)
+    $gdi = @{}
+    foreach ($d in Get-VddDisplays) { if ($d.Attached) { $gdi[$d.DeviceName.ToUpperInvariant()] = $d } }
+    $seen = @{}
+    $list = @()
+    for ($i = 0; $i -lt $s.PathCount; $i++) {
+        if (-not [SunshineVdd.Ccd]::IsPathActive($s, $i)) { continue }
+        $source = [string][SunshineVdd.Ccd]::GetSourceGdiName($s, $i)
+        if ($source -ieq $VirtualGdiName) { continue }
+        $target = [string][SunshineVdd.Ccd]::GetTargetDevicePath($s, $i)
+        if ($MonitorIdPattern -and $target -like "*$MonitorIdPattern*") { continue }
+        if (-not $target -or $seen.ContainsKey($target)) { continue }
+        $seen[$target] = $true
+        $info = $null
+        if ($source -and $gdi.ContainsKey($source.ToUpperInvariant())) { $info = $gdi[$source.ToUpperInvariant()] }
+        $width = 0; $height = 0; $hz = 0; $x = 0; $y = 0
+        if ($info) { $width = $info.Width; $height = $info.Height; $hz = $info.Frequency; $x = $info.X; $y = $info.Y }
+        $list += [pscustomobject]@{
+            Target    = $target
+            MonitorId = (Get-VddMonitorIdFromPath $target)
+            Name      = [string][SunshineVdd.Ccd]::GetTargetFriendlyName($s, $i)
+            GdiName   = $source
+            Width     = $width
+            Height    = $height
+            Frequency = $hz
+            X         = $x
+            Y         = $y
+            PixelRate = [long]$width * [long]$height * [long]$hz
+        }
+    }
+    return @($list | Sort-Object -Property @{ Expression = { $_.PixelRate } }, @{ Expression = { $_.Target } })
+}
+
+function Format-VddPhysicalCandidate {
+    param($Candidate)
+    return ('{0} "{1}" {2} {3}x{4}@{5} at ({6},{7}) pixel rate {8} px/s [{9}]' -f $Candidate.MonitorId, $Candidate.Name,
+        $Candidate.GdiName, $Candidate.Width, $Candidate.Height, $Candidate.Frequency, $Candidate.X, $Candidate.Y,
+        $Candidate.PixelRate.ToString([Globalization.CultureInfo]::InvariantCulture), $Candidate.Target)
+}
+
+# Picks the one physical display to keep on while streaming. With $Preferred, the first candidate
+# whose monitor ID (e.g. DELA0A3), device path, friendly name or GDI name matches it (-like, so
+# wildcards work and the match ignores case) wins; otherwise, or if nothing matches, the least
+# demanding display (lowest pixel rate) is kept. Returns $null when no physical display is active.
+function Select-VddPhysicalDisplayToKeep {
+    param([Parameter(Mandatory)][string]$VirtualGdiName, [string]$MonitorIdPattern, [string]$Preferred)
+    $candidates = @(Get-VddPhysicalDisplayCandidates -VirtualGdiName $VirtualGdiName -MonitorIdPattern $MonitorIdPattern)
+    if ($candidates.Count -eq 0) { return $null }
+    Write-VddLog "Active physical displays, least demanding first ($($candidates.Count)):"
+    foreach ($c in $candidates) { Write-VddLog ('  ' + (Format-VddPhysicalCandidate $c)) }
+    if ($Preferred) {
+        $match = @($candidates | Where-Object {
+                $_.MonitorId -like $Preferred -or $_.Target -like $Preferred -or $_.Name -like $Preferred -or $_.GdiName -like $Preferred
+            })
+        if ($match.Count -gt 0) {
+            if ($match.Count -gt 1) { Write-VddLog "'$Preferred' matches $($match.Count) displays; keeping the least demanding of them" 'WARN' }
+            Write-VddLog "Keeping $($match[0].MonitorId) ($($match[0].Name)): matches -PhysicalDisplayToKeep '$Preferred'"
+            return $match[0]
+        }
+        Write-VddLog "No active physical display matches -PhysicalDisplayToKeep '$Preferred'; falling back to the least demanding one" 'WARN'
+    }
+    Write-VddLog "Keeping $($candidates[0].MonitorId) ($($candidates[0].Name)): lowest pixel rate"
+    return $candidates[0]
+}
+
+# Deactivates every active path except the one driving $KeepGdiName (moved to (0,0), so it stays
+# primary) and, when $KeepTarget is given, the path to that physical monitor (a device path), which
+# keeps its mode and is moved to ($KeepX, $KeepY). Returns the device paths of the monitors it
+# deactivated.
 function Disable-VddOtherDisplays {
-    param([Parameter(Mandatory)][string]$KeepGdiName)
+    param([Parameter(Mandatory)][string]$KeepGdiName, [string]$KeepTarget = '', [int]$KeepX = 0, [int]$KeepY = 0)
     $s = [SunshineVdd.Ccd]::Query($true)
     $kept = $false
+    $keptPhysical = $false
+    $deactivated = @()
     for ($i = 0; $i -lt $s.PathCount; $i++) {
         if (-not [SunshineVdd.Ccd]::IsPathActive($s, $i)) { continue }
         $gdi = [SunshineVdd.Ccd]::GetSourceGdiName($s, $i)
         $name = [SunshineVdd.Ccd]::GetTargetFriendlyName($s, $i)
+        $target = [string][SunshineVdd.Ccd]::GetTargetDevicePath($s, $i)
         if ($gdi -ieq $KeepGdiName -and -not $kept) {
             [SunshineVdd.Ccd]::SetSourcePosition($s, $i, 0, 0)
             $kept = $true
             Write-VddLog "Keeping $gdi ($name) active"
+        } elseif ($KeepTarget -and $target -eq $KeepTarget -and -not $keptPhysical) {
+            [SunshineVdd.Ccd]::SetSourcePosition($s, $i, $KeepX, $KeepY)
+            $keptPhysical = $true
+            Write-VddLog "Keeping $gdi ($name) active at ($KeepX,$KeepY)"
         } else {
             [SunshineVdd.Ccd]::DeactivatePath($s, $i)
+            if ($target) { $deactivated += $target }
             Write-VddLog "Deactivating $gdi ($name)"
         }
     }
     if (-not $kept) { throw "Virtual display $KeepGdiName has no active path; refusing to deactivate the other displays" }
+    if ($KeepTarget -and -not $keptPhysical) { throw "Physical display $KeepTarget has no active path; refusing to deactivate the other displays" }
     $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
     $r = [SunshineVdd.Ccd]::Apply($s, $flags)
     if ($r -ne 0) { throw "SetDisplayConfig(deactivate other displays) failed with Win32 error $r" }
+    return $deactivated
 }
 
 # ---------------------------------------------------------------------------

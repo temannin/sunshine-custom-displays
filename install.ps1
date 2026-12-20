@@ -1,7 +1,7 @@
 # install.ps1 - install or uninstall the Sunshine virtual display prep commands.
 #
 #   Install:    irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1 | iex
-#   Options:    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -DisablePhysicalDisplays
+#   Options:    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -KeepOnePhysicalDisplay
 #   Uninstall:  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -Uninstall
 #
 # What it does:
@@ -21,6 +21,12 @@ param(
     [switch]$Uninstall,
     # Passed to Connect-VirtualDisplay.ps1: turn off physical monitors while streaming.
     [switch]$DisablePhysicalDisplays,
+    # Passed to Connect-VirtualDisplay.ps1: keep one physical monitor (the least demanding one) on
+    # while streaming and turn off the others. Cannot be combined with -DisablePhysicalDisplays.
+    [switch]$KeepOnePhysicalDisplay,
+    # Passed to Connect-VirtualDisplay.ps1 (implies -KeepOnePhysicalDisplay): the monitor to keep on,
+    # e.g. its monitor ID DELA0A3.
+    [string]$PhysicalDisplayToKeep,
     # Branch, tag, or commit to download the scripts from.
     [string]$Ref = 'main',
     [string]$Repository = 'temannin/sunshine-custom-displays',
@@ -55,6 +61,8 @@ function Invoke-SunshineVddInstaller {
         $argText = @('-Elevated')
         if ($Options.Uninstall) { $argText += '-Uninstall' }
         if ($Options.DisablePhysicalDisplays) { $argText += '-DisablePhysicalDisplays' }
+        if ($Options.KeepOnePhysicalDisplay) { $argText += '-KeepOnePhysicalDisplay' }
+        if ($Options.PhysicalDisplayToKeep) { $argText += '-PhysicalDisplayToKeep ' + (ConvertTo-PsLiteral $Options.PhysicalDisplayToKeep) }
         if ($Options.NoServiceRestart) { $argText += '-NoServiceRestart' }
         $argText += '-Ref ' + (ConvertTo-PsLiteral $Options.Ref)
         $argText += '-Repository ' + (ConvertTo-PsLiteral $Options.Repository)
@@ -189,6 +197,14 @@ function Invoke-SunshineVddInstaller {
     }
 
     # ----- main -----
+    if ($Options.PhysicalDisplayToKeep) { $Options.KeepOnePhysicalDisplay = $true }
+    if ($Options.DisablePhysicalDisplays -and $Options.KeepOnePhysicalDisplay) {
+        throw '-DisablePhysicalDisplays and -KeepOnePhysicalDisplay/-PhysicalDisplayToKeep cannot be combined: choose all physical monitors off, or exactly one kept on'
+    }
+    if ($Options.PhysicalDisplayToKeep -match '"') {
+        throw '-PhysicalDisplayToKeep cannot contain a double quote (")'
+    }
+
     if (-not (Test-Admin)) {
         if ($Options.Elevated) { throw 'Still not running as administrator after elevation' }
         Start-ElevatedCopy
@@ -258,6 +274,10 @@ function Invoke-SunshineVddInstaller {
 
     $extra = ''
     if ($Options.DisablePhysicalDisplays) { $extra = '-DisablePhysicalDisplays' }
+    if ($Options.KeepOnePhysicalDisplay) {
+        $extra = '-KeepOnePhysicalDisplay'
+        if ($Options.PhysicalDisplayToKeep) { $extra += ' -PhysicalDisplayToKeep "{0}"' -f $Options.PhysicalDisplayToKeep }
+    }
     $entry = [pscustomobject][ordered]@{
         'do'       = (Get-PrepCommand 'Connect-VirtualDisplay.ps1' $extra)
         'elevated' = $true
@@ -281,6 +301,8 @@ if ($MyInvocation.MyCommand.CommandType -eq 'ExternalScript' -and $MyInvocation.
 $installerOptions = @{
     Uninstall               = [bool]$Uninstall
     DisablePhysicalDisplays = [bool]$DisablePhysicalDisplays
+    KeepOnePhysicalDisplay  = [bool]$KeepOnePhysicalDisplay
+    PhysicalDisplayToKeep   = $PhysicalDisplayToKeep
     Ref                     = $Ref
     Repository              = $Repository
     InstallDirectory        = $InstallDirectory
