@@ -1,0 +1,147 @@
+# Contributing to sunshine-custom-displays
+
+See the [README](README.md) for installation, streaming modes, and recovery steps.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| [install.ps1](install.ps1) | Installs or removes the scripts and Sunshine global prep-command entry. |
+| [scripts/Connect-VirtualDisplay.ps1](scripts/Connect-VirtualDisplay.ps1) | Sunshine do command. Saves the host layout, sets up the virtual display, and applies the selected topology and scale. |
+| [scripts/Disconnect-VirtualDisplay.ps1](scripts/Disconnect-VirtualDisplay.ps1) | Sunshine undo command. Removes the virtual display and restores and verifies the saved layout. |
+| [scripts/SunshineVdd.psm1](scripts/SunshineVdd.psm1) | Shared Windows API wrappers, PnP device control, driver XML handling, scaling, logging, and state. |
+| [scripts/scaling.json](scripts/scaling.json) | Default scaling rules. The installer copies the file only if it is missing. |
+
+## Compatibility
+
+- Keep the scripts compatible with Windows PowerShell 5.1. Sunshine's installed prep commands
+  use `powershell.exe`. Keep the module's inline `Add-Type` source compatible with C# 5.
+- Resolve defaults that depend on `$PSScriptRoot` after `param()`, as both prep scripts do.
+- Keep the installer runnable through `irm | iex` and a downloaded script block. Both can
+  run without a script file on disk. When elevation needs a new process and there is no file to
+  relaunch, the installer downloads itself again. Avoid `exit` in the installer because
+  `iex` runs in the caller's shell.
+- Treat behavior on real display hardware as untested unless a hardware test is documented.
+
+## How the scripts work
+
+- Sunshine runs the do command at app launch and the undo command when the app session ends.
+  Connect reads `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`, and `SUNSHINE_CLIENT_FPS`
+  unless explicit mode parameters are supplied. Both commands log known `SUNSHINE_*` variables
+  (including unset ones) and any additional matching variables from the environment.
+- Connect snapshots the active `QueryDisplayConfig` paths and modes, monitor device paths, and
+  the driver's enabled state in `%ProgramData%\SunshineVirtualDisplay\state\state.json`. It
+  preserves an existing snapshot if a prior undo did not finish. It also records deactivated
+  monitor paths and the previous virtual display scale when applicable.
+- The module finds the driver by PnP hardware ID or friendly name. Driver settings resolve from `-VddSettingsPath`, the folder named by the `VDDPATH`
+  value under
+  `HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver`, then `C:\VirtualDisplayDriver`.
+  The script adds missing modes to `vdd_settings.xml` and restarts an already-enabled device
+  when the XML changes so the driver reloads it.
+- Connect sets the mode with `ChangeDisplaySettingsEx`. It rounds client FPS for the Windows mode
+  call and tries the driver's default refresh rate if the specific mode is rejected.
+  `SetDisplayConfig` repositions the desktop to make the virtual display primary. The opt-in
+  physical-display modes use the same API to deactivate paths. Keep-one mode sorts candidates by
+  pixel rate, then by monitor device path.
+- In default mode, `Get-VddSavedLayoutMatch` identifies the previously active physical monitors
+  that are still connected. If any are off, `Set-VddStreamLayout` combines their saved modes and
+  relative positions with the current virtual path. It places the virtual display to the right of
+  the rightmost physical display, aligns their top edges, and shifts the layout so that the virtual
+  display is primary at `(0,0)`. Connect logs a warning if a physical monitor remains off and
+  continues the stream.
+- The mode change skips `CDS_UPDATEREGISTRY`, and the `SetDisplayConfig` stream layout changes skip
+  `SDC_SAVE_TO_DATABASE`. The legacy `ChangeDisplaySettingsEx` primary-display fallback still
+  writes the layout because it needs `CDS_UPDATEREGISTRY` with `CDS_NORESET`. Restoring a saved
+  layout also writes it to the database.
+- Per-monitor scaling uses the undocumented `DisplayConfigGetDeviceInfo` and
+  `DisplayConfigSetDeviceInfo` types `-3` and `-4` with layouts from
+  [SetDPI](https://github.com/imniko/SetDPI). Scaling failures are logged and the scripts
+  continue.
+- Connect attempts rollback if setup fails after changes begin. Undo restores scale before removing
+  the virtual display. It normally disables the device before restoring topology, remaps the
+  saved adapter and target IDs by monitor device path, and skips disconnected targets. If the
+  saved layout cannot be applied, it tries Windows' remembered layout, then extend topology.
+  Undo verifies the primary display and any still-connected monitors recorded as deactivated.
+  Failed undo keeps the state for a retry, and successful undo removes it.
+- Both scripts log to `%ProgramData%\SunshineVirtualDisplay\logs\sunshine-vdd.log` by default.
+  Logs include the display inventory, device status, desktop access, and Windows errors.
+  Connect records `Displays after the virtual display appeared` and
+  `Windows display database layout for the connected monitors`. The latter comes from
+  `Write-VddDatabaseLayout`, which uses `Ccd.QueryDatabase` to read the remembered topology
+  via `QueryDisplayConfig(QDC_DATABASE_CURRENT)`. In default mode, look for
+  `Physical display ...: before ...; after ...` to check individual monitors.
+  At startup the module rotates a log larger than 1 MB to `sunshine-vdd.log.1`.
+
+## Installer parameters
+
+Use the [installer's script-block form](README.md#three-ways-to-run) to pass options to a downloaded
+copy. The installer identifies its own `global_prep_cmd` entries by the connect and disconnect script
+names, preserves other entries, and backs up an existing config before modifying it as
+`sunshine.conf.bak-YYYYMMDD-HHMMSS`.
+
+| Parameter | Purpose |
+| --- | --- |
+| `-DisablePhysicalDisplays` | Switch off the other displays during the stream. Mutually exclusive with both keep-one options. |
+| `-KeepOnePhysicalDisplay` | Keep one active physical monitor on during the stream. |
+| `-PhysicalDisplayToKeep <name>` | Choose the physical monitor to keep. Implies `-KeepOnePhysicalDisplay`. |
+| `-SunshineConfigPath <path>` | Override config discovery. The installer checks the service install location and then `%ProgramFiles%\Sunshine\config\sunshine.conf`. |
+| `-ServiceName <name>` | Override the Windows service used for config discovery and restart. Default `SunshineService`. |
+| `-Ref <branch/tag/commit>` | Select the download ref. Default `main`. |
+| `-Repository <owner/repo>` | Select the download repository. Default `temannin/sunshine-custom-displays`. |
+| `-InstallDirectory <path>` | Override the script directory. Default `%ProgramData%\SunshineVirtualDisplay`. The prep scripts' default state and log paths are independent of this setting. |
+| `-NoServiceRestart` | Skip restarting or starting Sunshine. |
+| `-Uninstall` | Remove the prep-command entry and installed scripts. |
+
+## Prep-command parameters
+
+Add parameters after the script path in Sunshine's do or undo command.
+
+| Connect parameter | Purpose |
+| --- | --- |
+| `-DisablePhysicalDisplays`, `-KeepOnePhysicalDisplay`, `-PhysicalDisplayToKeep <name>` | Select the physical-display behavior, as with the installer. |
+| `-Width`, `-Height`, `-RefreshRate` | Override individual values from the Sunshine client environment. |
+| `-VddSettingsPath <path>` | Override driver XML discovery. |
+| `-ContinueOnError` | Return exit code 0 after a setup failure so Sunshine can proceed. The default is exit code 1. |
+| `-Scale <percent>`, `-NoScaling` | Set an explicit scale or skip scaling entirely. |
+| `-ScalingConfigPath <path>` | Override the settings file. Default `scaling.json` beside the connect script. |
+
+| Disconnect parameter | Purpose |
+| --- | --- |
+| `-KeepDriverEnabled` | Leave the driver enabled while restoring the layout, for example on a headless host. |
+| `-DisableDriver` | Remove the virtual display and try Windows' remembered layout even when the state file is missing. |
+| `-DesktopAccessWaitSeconds <seconds>` | Retry `SetDisplayConfig` when Windows returns `ERROR_ACCESS_DENIED`. Default 30 seconds. |
+
+| Shared parameter | Default |
+| --- | --- |
+| `-DeviceHardwareId` | `Root\MttVDD` |
+| `-DeviceFriendlyName`, `-AdapterName` | `Virtual Display Driver` and `IddSampleDriver Device HDR` |
+| `-MonitorIdPattern` | `MTT1337`, which comes from the driver's default EDID. |
+| `-DisplayWaitSeconds` | 20 seconds to appear on connect, 10 seconds to disappear on undo. |
+| `-StateDirectory` | `%ProgramData%\SunshineVirtualDisplay\state` |
+| `-LogPath` | `%ProgramData%\SunshineVirtualDisplay\logs\sunshine-vdd.log` |
+
+## Manual setup and testing
+
+For manual setup, copy both prep scripts, the module, and `scaling.json` into one directory.
+If you downloaded the files in a browser, run
+`Get-ChildItem C:\ProgramData\SunshineVirtualDisplay | Unblock-File` with the directory you
+used. Add the following commands as the do and undo fields in Sunshine under
+**Configuration > General > Command Preparations**. Enable **Run as administrator**, then save and
+apply the configuration.
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\ProgramData\SunshineVirtualDisplay\Connect-VirtualDisplay.ps1"
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\ProgramData\SunshineVirtualDisplay\Disconnect-VirtualDisplay.ps1"
+```
+
+To exercise the scripts directly, run these commands in an elevated PowerShell window on the host
+with Sunshine idle. Use the console desktop because Remote Desktop uses a different display layout.
+
+```powershell
+Set-Location C:\ProgramData\SunshineVirtualDisplay
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Connect-VirtualDisplay.ps1 -Width 2560 -Height 1600 -RefreshRate 60
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Disconnect-VirtualDisplay.ps1
+```
+
+Check that the virtual display is primary at 2560×1600 after connect and that the previous layout
+returns after undo. Repeat through Sunshine using Moonlight's **Quit App** to trigger undo.
