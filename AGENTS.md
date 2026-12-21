@@ -74,10 +74,15 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 
 ## Installer parameters
 
-Use the [installer's script-block form](README.md#three-ways-to-run) to pass options to a downloaded
+Use the [installer's script-block form](README.md#quickstart) to pass options to a downloaded
 copy. The installer identifies its own `global_prep_cmd` entries by the connect and disconnect script
 names, preserves other entries, and backs up an existing config before modifying it as
 `sunshine.conf.bak-YYYYMMDD-HHMMSS`.
+It restarts Sunshine when the prep-command entry changes and sets **Run as administrator**.
+`-Uninstall` attempts to restore a recorded session, removes the entry, and deletes the installed
+scripts and state. It keeps logs, `scaling.json`, and modes added to `vdd_settings.xml`; the scripts
+save the original as `vdd_settings.xml.sunshine-backup` the first time they modify it.
+Scaling rounds to the nearest step Windows allows for the monitor.
 
 | Parameter | Purpose |
 | --- | --- |
