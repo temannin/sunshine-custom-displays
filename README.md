@@ -23,7 +23,7 @@ irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/ins
 # Keep one physical monitor on, turn the rest off
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -KeepOnePhysicalDisplay
 
-# Turn every physical monitor off (see the warning below)
+# Turn every physical monitor off (see the warning below); press Esc 3x at the host to get them back
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -DisablePhysicalDisplays
 
 # Uninstall (quit the running app first)
@@ -52,16 +52,18 @@ work and case is ignored. The log lists candidates under `Active physical displa
 `-DisablePhysicalDisplays` can leave the host with no local screen if restoring fails. Only use it if
 you can reach the host from another device. To recover:
 
-1. Trigger undo: **Quit App** in Moonlight, or **Troubleshooting > Force Close** in the Sunshine web UI
+1. Press **Esc three times quickly** on the host's keyboard (unlock the host first; the lock screen
+   blocks it). Keys sent from the Moonlight client don't count.
+2. Trigger undo: **Quit App** in Moonlight, or **Troubleshooting > Force Close** in the Sunshine web UI
    (`https://<host-ip>:47990`).
-2. In an elevated PowerShell window on the unlocked host desktop, run:
+3. In an elevated PowerShell window on the unlocked host desktop, run:
 
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SunshineVirtualDisplay\Disconnect-VirtualDisplay.ps1" -DisableDriver
    ```
 
-3. Press **Win+P** and select **PC screen only**.
-4. Last resort: disable **Virtual Display Driver** in Device Manager (Safe Mode if needed) and restart.
+4. Press **Win+P** and select **PC screen only**.
+5. Last resort: disable **Virtual Display Driver** in Device Manager (Safe Mode if needed) and restart.
 
 ## Display scaling
 

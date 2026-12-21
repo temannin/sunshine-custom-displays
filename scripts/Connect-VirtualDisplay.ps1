@@ -13,7 +13,10 @@
          apply a remembered layout with some of them off when the virtual display appears),
       5. optionally deactivates every other display (-DisablePhysicalDisplays), or every physical
          display but one (-KeepOnePhysicalDisplay),
-      6. sets the virtual display's Windows scaling for the client resolution (see scaling.json).
+      6. sets the virtual display's Windows scaling for the client resolution (see scaling.json),
+      7. with -DisablePhysicalDisplays, starts the triple-Esc recovery listener
+         (Watch-EscapeRecovery.ps1): pressing Esc three times quickly on a keyboard connected to the
+         PC restores the physical displays if the stream fails or the undo command never runs.
     None of the stream-time layouts are saved to the Windows display database, so Windows never
     remembers a layout with a physical display turned off.
     If any step fails, the saved layout is restored and the driver is put back the way it was, so the
@@ -39,6 +42,11 @@ param(
     [double]$RefreshRate,
     # Deactivate every display except the virtual one while streaming.
     [switch]$DisablePhysicalDisplays,
+    # With -DisablePhysicalDisplays: don't start the triple-Esc recovery listener.
+    [switch]$NoEscapeRecovery,
+    # With -DisablePhysicalDisplays: three Esc presses within this many seconds (0.3 to 10) on a
+    # keyboard connected to the PC restore the physical displays.
+    [double]$EscapeWindowSeconds = 1.5,
     # Keep exactly one physical display on while streaming (the least demanding one: lowest
     # width x height x refresh rate) and deactivate the others. Cannot be combined with
     # -DisablePhysicalDisplays.
@@ -208,6 +216,9 @@ try {
     if (-not (Test-VddAdmin)) {
         throw 'Administrator rights are required (enable "elevated" on the Sunshine prep command)'
     }
+    # A triple-Esc listener left over from an earlier session must not start a restore while this
+    # run changes the displays. A new one is started at the end if -DisablePhysicalDisplays is set.
+    try { [void](Stop-VddEscapeListener -StateDirectory $StateDirectory) } catch { Write-VddLog "Could not stop the triple-Esc listener: $($_.Exception.Message)" 'WARN' }
 
     $settingsPath = Resolve-VddSettingsPath -Override $VddSettingsPath
     Write-VddLog "Driver settings file: $settingsPath"
@@ -397,6 +408,30 @@ try {
 
     $state.Applied = $true
     Write-VddState -StateDirectory $StateDirectory -State $state
+
+    # Triple-Esc recovery, so the person at the PC isn't locked out if the stream fails or the undo
+    # command never runs. Best effort: the stream goes ahead without it.
+    if ($DisablePhysicalDisplays) {
+        if ($NoEscapeRecovery) {
+            Write-VddLog 'Triple-Esc recovery is off (-NoEscapeRecovery)'
+        } else {
+            try {
+                [void](Start-VddEscapeListener -StateDirectory $StateDirectory -ScriptPath (Join-Path $scriptDir 'Watch-EscapeRecovery.ps1') -Parameters @{
+                        StateDirectory     = $StateDirectory
+                        LogPath            = $LogPath
+                        Session            = (Get-VddStateSessionId -StateDirectory $StateDirectory)
+                        WindowSeconds      = $EscapeWindowSeconds
+                        DeviceHardwareId   = $DeviceHardwareId
+                        DeviceFriendlyName = $DeviceFriendlyName
+                        AdapterName        = $AdapterName
+                        MonitorIdPattern   = $MonitorIdPattern
+                    })
+                Write-VddLog "Triple-Esc recovery is on: pressing Esc 3 times within $EscapeWindowSeconds s on a keyboard connected to this PC restores the physical displays"
+            } catch {
+                Write-VddLog "Could not start the triple-Esc recovery listener (continuing without it): $($_.Exception.Message)" 'WARN'
+            }
+        }
+    }
     Write-VddLog '===== Connect-VirtualDisplay done ====='
     exit 0
 } catch {

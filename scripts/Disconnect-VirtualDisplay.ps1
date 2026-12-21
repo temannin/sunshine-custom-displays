@@ -3,6 +3,9 @@
     Sunshine "undo" prep command: turn the virtual display off and restore the saved display layout.
 
 .DESCRIPTION
+    First stops the triple-Esc recovery listener (Connect-VirtualDisplay.ps1 -DisablePhysicalDisplays),
+    if one is running. If the restore then fails, it starts the listener again, so the person at the
+    PC can retry with Esc.
     1. Restores the virtual display's previous Windows scale.
     2. Disables the Virtual Display Driver device so the virtual monitor is removed, even if the
        device was enabled before the stream (pass -KeepDriverEnabled to leave it on).
@@ -102,6 +105,7 @@ function Remove-VirtualDisplay {
     return $problem
 }
 
+$stoppedListener = $null
 Write-VddLog '===== Disconnect-VirtualDisplay start ====='
 Write-VddLog ("User={0}\{1} Admin={2} PS={3}" -f $env:USERDOMAIN, $env:USERNAME, (Test-VddAdmin), $PSVersionTable.PSVersion)
 try { Write-VddSunshineEnvironment } catch { Write-VddLog "Could not log the Sunshine environment: $($_.Exception.Message)" 'WARN' }
@@ -111,6 +115,8 @@ try {
     if (-not (Test-VddAdmin)) {
         throw 'Administrator rights are required (enable "elevated" on the Sunshine prep command)'
     }
+    # Stop the triple-Esc listener first, so it can't start a second restore while this one runs.
+    try { $stoppedListener = Stop-VddEscapeListener -StateDirectory $StateDirectory } catch { Write-VddLog "Could not stop the triple-Esc listener: $($_.Exception.Message)" 'WARN' }
     Write-VddDisplayList 'Displays before restore:'
 
     $state = Read-VddState -StateDirectory $StateDirectory
@@ -244,6 +250,17 @@ try {
 } catch {
     Write-VddLog "Restore failed: $($_.Exception.Message)" 'ERROR'
     if ($_.ScriptStackTrace) { Write-VddLog "Stack: $($_.ScriptStackTrace)" 'DEBUG' }
+    # The physical displays may still be off: give the person at the PC the triple-Esc retry back.
+    if ($stoppedListener) {
+        try {
+            if ($null -ne (Get-VddStateSessionId -StateDirectory $StateDirectory)) {
+                [void](Start-VddEscapeListener -StateDirectory $StateDirectory -EncodedCommand ([string]$stoppedListener.Command))
+                Write-VddLog 'Started the triple-Esc listener again: press Esc 3 times at the PC to retry the restore'
+            }
+        } catch {
+            Write-VddLog "Could not start the triple-Esc listener again: $($_.Exception.Message)" 'WARN'
+        }
+    }
     Write-VddLog '===== Disconnect-VirtualDisplay failed (state kept for a retry) ====='
     exit 1
 }

@@ -6,7 +6,8 @@
 #
 # What it does:
 #   1. Relaunches itself elevated if needed (one UAC prompt).
-#   2. Downloads the connect/disconnect scripts into %ProgramData%\SunshineVirtualDisplay, plus a
+#   2. Downloads the connect/disconnect scripts (and the triple-Esc recovery listener that
+#      -DisablePhysicalDisplays uses) into %ProgramData%\SunshineVirtualDisplay, plus a
 #      default scaling.json if there isn't one yet (an existing one is never overwritten).
 #   3. Backs up sunshine.conf, then adds or updates only this project's global_prep_cmd entry,
 #      keeping every other prep command as it was.
@@ -43,7 +44,7 @@ function Invoke-SunshineVddInstaller {
     param($Options)
 
     $ErrorActionPreference = 'Stop'
-    $scriptFiles = @('SunshineVdd.psm1', 'Connect-VirtualDisplay.ps1', 'Disconnect-VirtualDisplay.ps1')
+    $scriptFiles = @('SunshineVdd.psm1', 'Connect-VirtualDisplay.ps1', 'Disconnect-VirtualDisplay.ps1', 'Watch-EscapeRecovery.ps1')
     $rawBase = "https://raw.githubusercontent.com/$($Options.Repository)/$($Options.Ref)"
 
     function Write-Step([string]$Message) { Write-Host "==> $Message" -ForegroundColor Cyan }
