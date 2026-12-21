@@ -23,9 +23,9 @@
     The listener exits by itself when the saved state goes away (the session ended or the displays
     were restored), when its record in the state directory is removed or names another listener,
     and after -MaxHours. If the restore fails, it keeps the state and listens again for a retry.
-    Every step goes to the shared log file, including the first 50 key events and every Esc event
-    (up to 500), with the keyboard, its codes and what the event did to the count. The codes of keys
-    that type text are not logged.
+    Every step goes to the shared log file, including every Esc event (up to 500) with the keyboard,
+    its codes and what the event did to the count, and every 30 s a count of the other key events
+    per keyboard. -LogKeyEvents also logs the first 50 key events of every kind.
 
     Limitations: Windows doesn't deliver keyboard input to it while the lock screen, the sign-in
     screen or a UAC prompt has the keyboard, and software that forwards another computer's keyboard
@@ -47,7 +47,10 @@ param(
     [string[]]$DeviceHardwareId = @('Root\MttVDD'),
     [string[]]$DeviceFriendlyName = @('Virtual Display Driver', 'IddSampleDriver Device HDR'),
     [string[]]$AdapterName = @('Virtual Display Driver', 'IddSampleDriver Device HDR'),
-    [string]$MonitorIdPattern = 'MTT1337'
+    [string]$MonitorIdPattern = 'MTT1337',
+    # Also log the first 50 key events of every kind (by default only Esc events are logged one by
+    # one, and other keys are counted per keyboard).
+    [switch]$LogKeyEvents
 )
 
 $ErrorActionPreference = 'Stop'
@@ -305,6 +308,7 @@ namespace SunshineVdd
             public readonly List<uint> Presses = new List<uint>();
             public bool EscDown;
             public bool SeenEsc;
+            public int ResetFrom; // the Esc count another key press reset since the last Esc press
             public uint LastEsc;
         }
 
@@ -381,7 +385,8 @@ namespace SunshineVdd
         // An Esc press this soon after the previous one on the same physical keyboard is the same key
         // press, reported again by another of its collections or by a bouncing switch.
         const uint DuplicateMs = 50;
-        // Diagnostic log: the first key events of the listener, and Esc events up to a limit.
+        // Diagnostic log: Esc events up to a limit, and with LogAllKeys also the first key events of
+        // the listener. Other key events are only counted per keyboard (TakeOtherKeySummary).
         const int MaxLoggedEvents = 50;
         const int MaxLoggedEsc = 500;
 
@@ -389,6 +394,8 @@ namespace SunshineVdd
         static readonly Dictionary<string, PhysicalState> States = new Dictionary<string, PhysicalState>();
         static readonly Dictionary<IntPtr, EscKeyboard> Devices = new Dictionary<IntPtr, EscKeyboard>();
         static readonly List<string> PendingLog = new List<string>();
+        static readonly Dictionary<string, int> OtherKeys = new Dictionary<string, int>();
+        static readonly List<string> OtherKeyOrder = new List<string>();
         static WndProcDelegate wndProc;
         static Thread worker;
         static uint workerThreadId;
@@ -410,6 +417,9 @@ namespace SunshineVdd
         public static int CountedPresses;
         public static int InjectedPresses;
         public static int IgnoredPresses;
+
+        // Also log the first MaxLoggedEvents key events of every kind, not only Esc events (-LogKeyEvents).
+        public static bool LogAllKeys;
 
         // Error that ended the input thread after it started, if any.
         public static string LastError;
@@ -474,6 +484,26 @@ namespace SunshineVdd
                 string[] lines = PendingLog.ToArray();
                 PendingLog.Clear();
                 return lines;
+            }
+        }
+
+        // Returns how many key events other than Esc arrived since the last call, per keyboard, and
+        // clears the counts; null if there were none.
+        public static string TakeOtherKeySummary()
+        {
+            lock (Sync)
+            {
+                if (OtherKeyOrder.Count == 0) return null;
+                int total = 0;
+                List<string> parts = new List<string>();
+                foreach (string label in OtherKeyOrder)
+                {
+                    total += OtherKeys[label];
+                    parts.Add(OtherKeys[label] + " from " + label);
+                }
+                OtherKeys.Clear();
+                OtherKeyOrder.Clear();
+                return total + " other key events (" + string.Join(", ", parts.ToArray()) + ")";
             }
         }
 
@@ -720,6 +750,7 @@ namespace SunshineVdd
                 // Another key on the same keyboard breaks the sequence.
                 int had = state.Presses.Count;
                 state.Presses.Clear();
+                if (had > 0) state.ResetFrom = had;
                 return had > 0 ? "another key pressed: Esc count reset from " + had + " to 0" : "another key pressed";
             }
             if (isRelease)
@@ -737,6 +768,8 @@ namespace SunshineVdd
             if (state.SeenEsc && since <= DuplicateMs)
                 return "Esc press reported again within " + DuplicateMs + " ms (another part of the same keyboard, or switch bounce): not counted";
             if (state.EscDown) note = " (no release seen since the previous Esc press, so this is a new press)";
+            if (state.ResetFrom > 0) note += " (another key pressed on this keyboard reset the earlier count of " + state.ResetFrom + ")";
+            state.ResetFrom = 0;
             state.EscDown = true;
             state.SeenEsc = true;
             state.LastEsc = now;
@@ -759,25 +792,38 @@ namespace SunshineVdd
             return "Esc press " + state.Presses.Count + " of " + Required + " within " + window + " ms" + note;
         }
 
-        // Call with Sync held. Logs the first MaxLoggedEvents key events and up to MaxLoggedEsc Esc events.
+        // Call with Sync held. Logs Esc events up to MaxLoggedEsc, and with LogAllKeys the first
+        // MaxLoggedEvents key events of any kind. Other key events are counted per keyboard.
         static void LogKey(string label, bool isEsc, bool isRelease, ushort makeCode, ushort flags, ushort vkey, uint message, uint now, string decision)
         {
-            bool early = KeyEvents <= MaxLoggedEvents;
-            if (!early && !(isEsc && loggedEsc < MaxLoggedEsc))
+            if (!isEsc)
             {
-                if (!isEsc && !eventLimitLogged)
+                if (!(LogAllKeys && KeyEvents <= MaxLoggedEvents))
                 {
-                    eventLimitLogged = true;
-                    PendingLog.Add("key events: the first " + MaxLoggedEvents + " were logged; from now on only Esc events are");
+                    if (LogAllKeys && !eventLimitLogged)
+                    {
+                        eventLimitLogged = true;
+                        PendingLog.Add("key events: the first " + MaxLoggedEvents + " were logged; from now on only Esc events are");
+                    }
+                    int n;
+                    if (!OtherKeys.TryGetValue(label, out n)) OtherKeyOrder.Add(label);
+                    OtherKeys[label] = n + 1;
+                    return;
                 }
-                else if (isEsc && !escLimitLogged)
+            }
+            else if (loggedEsc >= MaxLoggedEsc)
+            {
+                if (!escLimitLogged)
                 {
                     escLimitLogged = true;
-                    PendingLog.Add("key events: " + MaxLoggedEsc + " Esc events were logged; no more key events are");
+                    PendingLog.Add("key events: " + MaxLoggedEsc + " Esc events were logged; no more are");
                 }
                 return;
             }
-            if (isEsc) loggedEsc++;
+            else
+            {
+                loggedEsc++;
+            }
             string key;
             if (!isEsc && IsTypingKey(vkey))
                 key = "a typing key " + (isRelease ? "up" : "down") + " (codes not logged)";
@@ -797,11 +843,18 @@ function Write-ListenerLog {
     Write-VddLog "Esc listener: $Message" $Level
 }
 
-# Writes the lines the input thread queued: keyboards seen for the first time and key events (the
-# first 50 of the listener, then Esc events only, up to 500).
+# Writes the lines the input thread queued (keyboards seen for the first time and Esc events, up to
+# 500) and, every 30 s or with -Summary, how many other key events each keyboard sent.
+$lastSummary = Get-Date
 function Write-KeyEventLog {
+    param([switch]$Summary)
     try {
         foreach ($line in @([SunshineVdd.EscWatch]::TakeLog())) { Write-ListenerLog $line }
+        if ($Summary -or ((Get-Date) - $script:lastSummary).TotalSeconds -ge 30) {
+            $script:lastSummary = Get-Date
+            $text = [SunshineVdd.EscWatch]::TakeOtherKeySummary()
+            if ($text) { Write-ListenerLog "$text since the last count" }
+        }
     } catch { }
 }
 
@@ -883,6 +936,8 @@ try {
     if ($reason) { Write-ListenerLog "exiting before it started listening: $reason"; return }
 
     # Listen first: describing the keyboards must not delay it.
+    [SunshineVdd.EscWatch]::LogAllKeys = [bool]$LogKeyEvents
+    if ($LogKeyEvents) { Write-ListenerLog 'logging the first 50 key events of every kind (-LogKeyEvents)' }
     $err = [SunshineVdd.EscWatch]::Start([int]($WindowSeconds * 1000))
     if ($err) { throw "could not listen for keyboard input: $err" }
     Write-ListenerLog "listening: press Esc 3 times within $WindowSeconds s on a keyboard connected to this PC to restore the physical displays"
@@ -896,6 +951,7 @@ try {
         if ($fired) {
             $trigger = [SunshineVdd.EscWatch]::TakeTrigger()
             if (-not $trigger) { continue }
+            Write-KeyEventLog -Summary
             Write-ListenerLog "Esc pressed 3 times within $WindowSeconds s on $($trigger.Description): restoring the physical displays" 'WARN'
             [SunshineVdd.EscWatch]::Stop()
             # Drop the record first, so Disconnect-VirtualDisplay.ps1 doesn't stop this process.
@@ -943,7 +999,7 @@ try {
 } finally {
     try { [SunshineVdd.EscWatch]::Stop() } catch { }
     Remove-OwnRecord
-    Write-KeyEventLog
+    Write-KeyEventLog -Summary
     try {
         Write-ListenerLog ('stopped; key events: {0}, Esc presses counted: {1}, ignored as injected input: {2}, ignored from software keyboards: {3}' -f
             [SunshineVdd.EscWatch]::KeyEvents, [SunshineVdd.EscWatch]::CountedPresses, [SunshineVdd.EscWatch]::InjectedPresses, [SunshineVdd.EscWatch]::IgnoredPresses)

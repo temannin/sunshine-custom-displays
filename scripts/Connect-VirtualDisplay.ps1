@@ -47,6 +47,9 @@ param(
     # With -DisablePhysicalDisplays: three Esc presses within this many seconds (0.3 to 10) on a
     # keyboard connected to the PC restore the physical displays.
     [double]$EscapeWindowSeconds = 1.5,
+    # With -DisablePhysicalDisplays: the listener also logs the first 50 key events of every kind,
+    # not only Esc events.
+    [switch]$EscapeRecoveryDebug,
     # Keep exactly one physical display on while streaming (the least demanding one: lowest
     # width x height x refresh rate) and deactivate the others. Cannot be combined with
     # -DisablePhysicalDisplays.
@@ -421,6 +424,7 @@ try {
                         LogPath            = $LogPath
                         Session            = (Get-VddStateSessionId -StateDirectory $StateDirectory)
                         WindowSeconds      = $EscapeWindowSeconds
+                        LogKeyEvents       = [bool]$EscapeRecoveryDebug
                         DeviceHardwareId   = $DeviceHardwareId
                         DeviceFriendlyName = $DeviceFriendlyName
                         AdapterName        = $AdapterName
