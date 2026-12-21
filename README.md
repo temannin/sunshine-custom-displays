@@ -66,12 +66,18 @@ shows which client asked for what.
    reads this file only when it starts, so if the file changes the script restarts the device.
 3. Enables the **Virtual Display Driver** device, then waits for its monitor to join the desktop.
 4. Sets the virtual monitor to the requested mode (`ChangeDisplaySettingsEx`) and makes it the
-   primary display, so Sunshine captures it.
+   primary display, so Sunshine captures it. Without options, it also checks that every physical
+   monitor that was on before is still on, and turns any that Windows switched off back on (see
+   [Physical monitors while streaming](#physical-monitors-while-streaming)).
 5. With `-DisablePhysicalDisplays`, turns off every other display. With `-KeepOnePhysicalDisplay`,
    turns off every physical display but one (`SetDisplayConfig`). See
    [Physical monitors while streaming](#physical-monitors-while-streaming).
 6. Sets the virtual display's Windows scaling to suit the client's resolution, for example 200% for
    a client whose shorter side is 1600 pixels or more (see [Display scaling](#display-scaling)).
+
+None of these changes are saved to the Windows display database (the layouts Windows remembers for
+each set of connected monitors), so a stream never leaves Windows remembering a layout with a
+monitor turned off.
 
 If any step fails, the script puts the saved layout back and disables the device again if it
 was disabled before, so the physical monitor stays usable. It then exits with code 1, so Sunshine
@@ -136,8 +142,18 @@ UI (`https://localhost:47990`), or restart the Sunshine service.
 ## Physical monitors while streaming
 
 Without options, the connect script leaves every physical monitor on; the virtual display is
-added next to them and becomes the primary display. Two options turn physical monitors off for
-the stream. They can't be combined: the installer and the connect script stop with an error if
+added next to them and becomes the primary display.
+
+When the virtual monitor appears, Windows applies the layout it remembers for that set of monitors,
+and that layout can have a physical monitor turned off (for example one remembered from a stream
+with `-KeepOnePhysicalDisplay`). The log shows this as `Displays after the virtual display
+appeared` and `Windows display database layout for the connected monitors`. The connect script
+then applies the layout saved before the stream to the physical monitors (their modes and their
+positions relative to each other) and puts the virtual display to the right of them, top edges
+aligned, as the primary display. The log has a `Physical display ...: before ...; after ...` line
+for each physical monitor, and a warning if one is still off.
+
+Two options turn physical monitors off for the stream. They can't be combined: the installer and the connect script stop with an error if
 both are given.
 
 - `-KeepOnePhysicalDisplay` keeps exactly one physical monitor on and turns the others off. By

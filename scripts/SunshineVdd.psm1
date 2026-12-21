@@ -105,6 +105,10 @@ namespace SunshineVdd
         [DllImport("user32.dll")]
         public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] byte[] pathArray, ref uint numModeInfoArrayElements, [Out] byte[] modeInfoArray, IntPtr currentTopologyId);
 
+        // Overload for QDC_DATABASE_CURRENT, which requires a topology ID out parameter.
+        [DllImport("user32.dll", EntryPoint = "QueryDisplayConfig")]
+        public static extern int QueryDisplayConfigTopology(uint flags, ref uint numPathArrayElements, [Out] byte[] pathArray, ref uint numModeInfoArrayElements, [Out] byte[] modeInfoArray, out uint currentTopologyId);
+
         [DllImport("user32.dll")]
         public static extern int SetDisplayConfig(uint numPathArrayElements, byte[] pathArray, uint numModeInfoArrayElements, byte[] modeInfoArray, uint flags);
 
@@ -202,6 +206,9 @@ namespace SunshineVdd
         }
 
         // Returns a DISP_CHANGE_* code (0 = success). frequency <= 0 keeps the driver's choice.
+        // The change is dynamic (no CDS_UPDATEREGISTRY): CDS_UPDATEREGISTRY would save the whole
+        // current layout, including any monitor that is off at that moment, to the Windows display
+        // database, which Windows applies again the next time the virtual display appears.
         public static int SetMode(string deviceName, int width, int height, int frequency, bool testOnly)
         {
             DEVMODE m = NewDevMode();
@@ -217,7 +224,7 @@ namespace SunshineVdd
                 m.dmDisplayFrequency = (uint)frequency;
                 m.dmFields |= DM_DISPLAYFREQUENCY;
             }
-            uint flags = testOnly ? CDS_TEST : CDS_UPDATEREGISTRY;
+            uint flags = testOnly ? CDS_TEST : 0;
             return Native.ChangeDisplaySettingsEx(deviceName, ref m, IntPtr.Zero, flags, IntPtr.Zero);
         }
 
@@ -226,6 +233,8 @@ namespace SunshineVdd
 
         // Legacy fallback: makes deviceName the primary display by moving it to (0,0) and shifting
         // every other attached display by the same offset, then applying all changes at once.
+        // CDS_NORESET only works with CDS_UPDATEREGISTRY, so this does save the layout to the
+        // Windows display database; it only runs when the SetDisplayConfig route fails.
         public static int SetPrimary(string deviceName)
         {
             LastStep = "read current settings of " + deviceName;
@@ -275,6 +284,7 @@ namespace SunshineVdd
         public const int ModeSize = 64;
         public const uint QDC_ALL_PATHS = 0x1;
         public const uint QDC_ONLY_ACTIVE_PATHS = 0x2;
+        public const uint QDC_DATABASE_CURRENT = 0x4;
         public const uint SDC_TOPOLOGY_EXTEND = 0x4;
         public const uint SDC_USE_DATABASE_CURRENT = 0xF;
         public const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x20;
@@ -309,6 +319,34 @@ namespace SunshineVdd
                 return s;
             }
             throw new InvalidOperationException("QueryDisplayConfig kept reporting an insufficient buffer");
+        }
+
+        // The layout the Windows display database holds for the monitors connected now, i.e. what
+        // Windows applies when this set of monitors appears. topologyId is a DISPLAYCONFIG_TOPOLOGY_ID
+        // (1 internal, 2 clone, 4 extend, 8 external).
+        public static DisplayConfigSnapshot QueryDatabase(out uint topologyId)
+        {
+            topologyId = 0;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                uint np, nm;
+                int r = Native.GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, out np, out nm);
+                if (r != 0) throw new System.ComponentModel.Win32Exception(r, "GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT) failed");
+                byte[] paths = new byte[np * PathSize];
+                byte[] modes = new byte[nm * ModeSize];
+                r = Native.QueryDisplayConfigTopology(QDC_DATABASE_CURRENT, ref np, paths, ref nm, modes, out topologyId);
+                if (r == ERROR_INSUFFICIENT_BUFFER) continue;
+                if (r != 0) throw new System.ComponentModel.Win32Exception(r, "QueryDisplayConfig(QDC_DATABASE_CURRENT) failed");
+                DisplayConfigSnapshot s = new DisplayConfigSnapshot();
+                s.PathCount = np;
+                s.ModeCount = nm;
+                s.Paths = new byte[np * PathSize];
+                s.Modes = new byte[nm * ModeSize];
+                Array.Copy(paths, s.Paths, s.Paths.Length);
+                Array.Copy(modes, s.Modes, s.Modes.Length);
+                return s;
+            }
+            throw new InvalidOperationException("QueryDisplayConfig(QDC_DATABASE_CURRENT) kept reporting an insufficient buffer");
         }
 
         // Returns a Win32 error code (0 = success).
@@ -420,6 +458,32 @@ namespace SunshineVdd
             return r;
         }
 
+        // Appends b's paths and mode entries to a's, re-indexing b's mode references. The two must
+        // not share a source (adapter + source ID), e.g. physical paths and the virtual display's.
+        public static DisplayConfigSnapshot Combine(DisplayConfigSnapshot a, DisplayConfigSnapshot b)
+        {
+            DisplayConfigSnapshot r = new DisplayConfigSnapshot();
+            r.PathCount = a.PathCount + b.PathCount;
+            r.ModeCount = a.ModeCount + b.ModeCount;
+            r.Paths = new byte[r.PathCount * PathSize];
+            r.Modes = new byte[r.ModeCount * ModeSize];
+            Array.Copy(a.Paths, 0, r.Paths, 0, (int)a.PathCount * PathSize);
+            Array.Copy(b.Paths, 0, r.Paths, (int)a.PathCount * PathSize, (int)b.PathCount * PathSize);
+            Array.Copy(a.Modes, 0, r.Modes, 0, (int)a.ModeCount * ModeSize);
+            Array.Copy(b.Modes, 0, r.Modes, (int)a.ModeCount * ModeSize, (int)b.ModeCount * ModeSize);
+            for (int i = (int)a.PathCount; i < (int)r.PathCount; i++)
+            {
+                foreach (int offset in new int[] { 12, 32 })
+                {
+                    int p = i * PathSize + offset;
+                    uint idx = BitConverter.ToUInt32(r.Paths, p);
+                    if (idx == MODE_IDX_INVALID) continue;
+                    BitConverter.GetBytes(idx + a.ModeCount).CopyTo(r.Paths, p);
+                }
+            }
+            return r;
+        }
+
         static void RemapMode(DisplayConfigSnapshot s, byte[] path, int idxOffset, long oldLuid, long newLuid, bool setId, uint newId, List<byte[]> modes, Dictionary<uint, int> modeMap)
         {
             uint idx = BitConverter.ToUInt32(path, idxOffset);
@@ -468,6 +532,20 @@ namespace SunshineVdd
             if (BitConverter.ToUInt32(s.Modes, m) != 1) return false; // DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
             x = BitConverter.ToInt32(s.Modes, m + 28);
             y = BitConverter.ToInt32(s.Modes, m + 32);
+            return true;
+        }
+
+        // Reads the desktop size (width x height) of the source mode referenced by a path.
+        public static bool GetSourceSize(DisplayConfigSnapshot s, int pathIndex, out int width, out int height)
+        {
+            width = 0;
+            height = 0;
+            uint idx = BitConverter.ToUInt32(s.Paths, pathIndex * PathSize + 12);
+            if (idx == MODE_IDX_INVALID || idx >= s.ModeCount) return false;
+            int m = (int)idx * ModeSize;
+            if (BitConverter.ToUInt32(s.Modes, m) != 1) return false; // DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            width = (int)BitConverter.ToUInt32(s.Modes, m + 16);
+            height = (int)BitConverter.ToUInt32(s.Modes, m + 20);
             return true;
         }
 
@@ -977,19 +1055,19 @@ function Get-VddPrimaryTarget {
     return (Get-VddSnapshotPrimaryTarget -Snapshot ([SunshineVdd.Ccd]::Query($true)))
 }
 
-# Applies the layout saved in $State to the monitors that are connected now and records it in
-# the Windows display database. Adapter LUIDs and target IDs change when a display driver restarts
-# (the connect script restarts the virtual display driver to add a mode) and after a reboot, which
-# makes the raw snapshot fail with ERROR_INVALID_PARAMETER. So each saved path is matched to a
-# connected monitor by its device path and moved to that monitor's current adapter and target.
-# Saved paths whose monitor is gone are left out, and so are the virtual display's paths when
-# $DropVirtual is set. Returns $true when the layout was applied.
-function Restore-VddSavedLayout {
+# Matches the active paths of the layout saved in $State to the monitors that are connected now.
+# Adapter LUIDs and target IDs change when a display driver restarts (the connect script restarts
+# the virtual display driver to add a mode) and after a reboot, which makes the raw snapshot fail
+# with ERROR_INVALID_PARAMETER. So each saved path is matched to a connected monitor by its device
+# path, and its current adapter and target are looked up. Saved paths whose monitor is gone are
+# left out, and so are the virtual display's paths when $DropVirtual is set. Returns the saved
+# snapshot (Saved) with, for each matched path, its index, current adapter LUID and target ID, and
+# monitor device path (Indices, Luids, TargetIds, Targets), ready for Ccd.Remap.
+function Get-VddSavedLayoutMatch {
     param(
         [Parameter(Mandatory)]$State,
         [string]$MonitorIdPattern,
-        [switch]$DropVirtual,
-        [int]$AccessWaitSeconds = 0
+        [switch]$DropVirtual
     )
     $saved = ConvertFrom-VddSnapshotRecord $State.Layout
     $recorded = @()
@@ -999,6 +1077,7 @@ function Restore-VddSavedLayout {
     $indices = New-Object 'System.Collections.Generic.List[int]'
     $luids = New-Object 'System.Collections.Generic.List[long]'
     $ids = New-Object 'System.Collections.Generic.List[uint32]'
+    $targets = New-Object 'System.Collections.Generic.List[string]'
     for ($i = 0; $i -lt $saved.PathCount; $i++) {
         if (-not [SunshineVdd.Ccd]::IsPathActive($saved, $i)) { continue }
         $device = ''
@@ -1024,13 +1103,35 @@ function Restore-VddSavedLayout {
         } else {
             Write-VddLog "Saved path ${i} ($($now.Name)): adapter and target unchanged"
         }
-        $indices.Add($i); $luids.Add([long]$now.Luid); $ids.Add([uint32]$now.TargetId)
+        $indices.Add($i); $luids.Add([long]$now.Luid); $ids.Add([uint32]$now.TargetId); $targets.Add($device)
     }
+    return [pscustomobject]@{
+        Saved     = $saved
+        Indices   = $indices.ToArray()
+        Luids     = $luids.ToArray()
+        TargetIds = $ids.ToArray()
+        Targets   = $targets.ToArray()
+    }
+}
+
+# Applies the layout saved in $State to the monitors that are connected now (see
+# Get-VddSavedLayoutMatch) and records it in the Windows display database. This is the layout from
+# before the stream, so it is safe to remember. Returns $true when the layout was applied.
+function Restore-VddSavedLayout {
+    param(
+        [Parameter(Mandatory)]$State,
+        [string]$MonitorIdPattern,
+        [switch]$DropVirtual,
+        [int]$AccessWaitSeconds = 0
+    )
+    $match = Get-VddSavedLayoutMatch -State $State -MonitorIdPattern $MonitorIdPattern -DropVirtual:$DropVirtual
+    $saved = $match.Saved
+    $indices = $match.Indices
     if ($indices.Count -eq 0) {
         Write-VddLog 'No saved display path matches a connected monitor; the saved layout cannot be applied' 'WARN'
         return $false
     }
-    $layout = [SunshineVdd.Ccd]::Remap($saved, $indices.ToArray(), $luids.ToArray(), $ids.ToArray())
+    $layout = [SunshineVdd.Ccd]::Remap($saved, $match.Indices, $match.Luids, $match.TargetIds)
     $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor
     [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
     $call = { [SunshineVdd.Ccd]::Apply($layout, $flags) }.GetNewClosure()
@@ -1064,7 +1165,9 @@ function Restore-VddDisplayDatabase {
 
 # Makes $GdiName the primary display. Windows treats the display at desktop position (0,0) as
 # primary, so this shifts the whole layout (CCD SetDisplayConfig) to put $GdiName at (0,0) and keeps
-# every display's position relative to the others. Falls back to ChangeDisplaySettingsEx.
+# every display's position relative to the others. Falls back to ChangeDisplaySettingsEx. The
+# stream-time layout is not saved to the Windows display database (no SDC_SAVE_TO_DATABASE), so a
+# stream never leaves Windows remembering it.
 function Set-VddPrimaryDisplay {
     param([Parameter(Mandatory)][string]$GdiName)
     $s = [SunshineVdd.Ccd]::Query($true)
@@ -1082,8 +1185,7 @@ function Set-VddPrimaryDisplay {
         } else {
             Write-VddLog "Shifting the desktop layout by ($(-$x),$(-$y)) to put $GdiName at (0,0)"
             [SunshineVdd.Ccd]::OffsetSourcePositions($s, -$x, -$y)
-            $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor
-            [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
+            $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
             $r = [SunshineVdd.Ccd]::Apply($s, $flags)
             if ($r -eq 0) { return }
             $ccdError = "SetDisplayConfig failed with Win32 error $r"
@@ -1107,11 +1209,12 @@ function Get-VddMonitorIdFromPath {
     return ''
 }
 
-# Every active physical display (any active path not driven by $VirtualGdiName), with its current
-# mode and pixel rate (width x height x refresh rate), sorted least demanding first. Ties are
-# broken by monitor device path so the order never depends on enumeration order.
+# Every active physical display (any active path not driven by $VirtualGdiName and whose monitor
+# does not match $MonitorIdPattern), with its current mode and pixel rate (width x height x refresh
+# rate), sorted least demanding first. Ties are broken by monitor device path so the order never
+# depends on enumeration order.
 function Get-VddPhysicalDisplayCandidates {
-    param([Parameter(Mandatory)][string]$VirtualGdiName, [string]$MonitorIdPattern)
+    param([string]$VirtualGdiName = '', [string]$MonitorIdPattern)
     $s = [SunshineVdd.Ccd]::Query($true)
     $gdi = @{}
     foreach ($d in Get-VddDisplays) { if ($d.Attached) { $gdi[$d.DeviceName.ToUpperInvariant()] = $d } }
@@ -1120,7 +1223,7 @@ function Get-VddPhysicalDisplayCandidates {
     for ($i = 0; $i -lt $s.PathCount; $i++) {
         if (-not [SunshineVdd.Ccd]::IsPathActive($s, $i)) { continue }
         $source = [string][SunshineVdd.Ccd]::GetSourceGdiName($s, $i)
-        if ($source -ieq $VirtualGdiName) { continue }
+        if ($VirtualGdiName -and $source -ieq $VirtualGdiName) { continue }
         $target = [string][SunshineVdd.Ccd]::GetTargetDevicePath($s, $i)
         if ($MonitorIdPattern -and $target -like "*$MonitorIdPattern*") { continue }
         if (-not $target -or $seen.ContainsKey($target)) { continue }
@@ -1212,6 +1315,95 @@ function Disable-VddOtherDisplays {
     $r = [SunshineVdd.Ccd]::Apply($s, $flags)
     if ($r -ne 0) { throw "SetDisplayConfig(deactivate other displays) failed with Win32 error $r" }
     return $deactivated
+}
+
+# Logs the layout the Windows display database holds for the monitors connected now: the layout
+# Windows applies by itself when this set of monitors appears (for example when the virtual display
+# is enabled). Lists each path and every connected monitor that is not active in it.
+function Write-VddDatabaseLayout {
+    param([string]$Title = 'Windows display database layout for the connected monitors')
+    $topology = [uint32]0
+    $db = [SunshineVdd.Ccd]::QueryDatabase([ref]$topology)
+    $topologyNames = @{ 1 = 'internal'; 2 = 'clone'; 4 = 'extend'; 8 = 'external' }
+    $topologyText = "$topology"
+    if ($topologyNames.ContainsKey([int]$topology)) { $topologyText = $topologyNames[[int]$topology] }
+    Write-VddLog "${Title} (topology $topologyText, $($db.PathCount) paths):"
+    $active = @()
+    for ($i = 0; $i -lt $db.PathCount; $i++) {
+        $target = [string][SunshineVdd.Ccd]::GetTargetDevicePath($db, $i)
+        $name = [string][SunshineVdd.Ccd]::GetTargetFriendlyName($db, $i)
+        $isActive = [SunshineVdd.Ccd]::IsPathActive($db, $i)
+        if ($isActive -and $target) { $active += $target }
+        $x = 0; $y = 0; $w = 0; $h = 0
+        $where = ''
+        if ([SunshineVdd.Ccd]::GetSourcePosition($db, $i, [ref]$x, [ref]$y) -and [SunshineVdd.Ccd]::GetSourceSize($db, $i, [ref]$w, [ref]$h)) {
+            $where = " ${w}x${h} at ($x,$y)"
+        }
+        $stateText = 'inactive'
+        if ($isActive) { $stateText = 'active' }
+        Write-VddLog ("  [{0}] {1} ({2}){3}" -f $stateText, $name, (Get-VddMonitorIdFromPath $target), $where)
+    }
+    $connected = Get-VddConnectedTargets
+    foreach ($device in @($connected.Keys | Sort-Object)) {
+        if ($active -notcontains $device) {
+            Write-VddLog ("  off in this layout: {0} ({1})" -f $connected[$device].Name, (Get-VddMonitorIdFromPath $device))
+        }
+    }
+}
+
+# The active physical displays (see Get-VddPhysicalDisplayCandidates), keyed by monitor device path.
+function Get-VddPhysicalDisplayMap {
+    param([string]$VirtualGdiName = '', [string]$MonitorIdPattern)
+    $map = @{}
+    foreach ($c in @(Get-VddPhysicalDisplayCandidates -VirtualGdiName $VirtualGdiName -MonitorIdPattern $MonitorIdPattern)) { $map[$c.Target] = $c }
+    return $map
+}
+
+# "on, WxH@Hz at (x,y)" for an entry of Get-VddPhysicalDisplayMap, or "off" when $Candidate is $null.
+function Format-VddPhysicalState {
+    param($Candidate)
+    if (-not $Candidate) { return 'off' }
+    return ('on, {0}x{1}@{2} at ({3},{4})' -f $Candidate.Width, $Candidate.Height, $Candidate.Frequency, $Candidate.X, $Candidate.Y)
+}
+
+# The stream layout without options: every physical display from the layout saved before connect
+# ($Match, from Get-VddSavedLayoutMatch -DropVirtual), with its saved mode and its saved position
+# relative to the others, plus the virtual display $VirtualGdiName in its current mode. The
+# virtual display goes right of the physical display whose right edge is furthest right, top edges
+# aligned, so the two touch. The whole layout is then shifted so the virtual display is at (0,0),
+# which makes it primary. The layout is applied without SDC_SAVE_TO_DATABASE, so Windows does not
+# remember it. Throws when it cannot be built or applied.
+function Set-VddStreamLayout {
+    param([Parameter(Mandatory)]$Match, [Parameter(Mandatory)][string]$VirtualGdiName)
+    if ($Match.Indices.Count -eq 0) { throw 'No physical display of the saved layout is connected' }
+    $physical = [SunshineVdd.Ccd]::Remap($Match.Saved, $Match.Indices, $Match.Luids, $Match.TargetIds)
+    $right = $null
+    $top = 0
+    for ($i = 0; $i -lt $physical.PathCount; $i++) {
+        $x = 0; $y = 0; $w = 0; $h = 0
+        if (-not [SunshineVdd.Ccd]::GetSourcePosition($physical, $i, [ref]$x, [ref]$y)) { continue }
+        if (-not [SunshineVdd.Ccd]::GetSourceSize($physical, $i, [ref]$w, [ref]$h)) { continue }
+        if ($null -eq $right -or ($x + $w) -gt $right) { $right = $x + $w; $top = $y }
+    }
+    if ($null -eq $right) { throw 'The saved layout has no desktop position for any physical display' }
+    $current = [SunshineVdd.Ccd]::Query($true)
+    $v = Get-VddActivePathIndex -Snapshot $current -GdiName $VirtualGdiName
+    if ($v -lt 0) { throw "No active display path for $VirtualGdiName" }
+    # Remapping a path onto its own adapter and target just copies it with its mode entries.
+    $virtual = [SunshineVdd.Ccd]::Remap($current, [int[]]@($v), [long[]]@([SunshineVdd.Ccd]::GetTargetAdapterLuid($current, $v)),
+        [uint32[]]@([SunshineVdd.Ccd]::GetTargetId($current, $v)))
+    $layout = [SunshineVdd.Ccd]::Combine($physical, $virtual)
+    $virtualIndex = [int]$physical.PathCount
+    [SunshineVdd.Ccd]::SetSourcePosition($layout, $virtualIndex, $right, $top)
+    [SunshineVdd.Ccd]::OffsetSourcePositions($layout, -$right, -$top)
+    $vx = 1; $vy = 1
+    if (-not [SunshineVdd.Ccd]::GetSourcePosition($layout, $virtualIndex, [ref]$vx, [ref]$vy) -or $vx -ne 0 -or $vy -ne 0) {
+        throw "Could not place $VirtualGdiName at (0,0) in the stream layout"
+    }
+    Write-VddLog "Applying the stream layout: $($Match.Indices.Count) physical display path(s) as saved before connect, $VirtualGdiName right of them at (0,0) as primary (shifting the saved layout by ($(-$right),$(-$top)))"
+    $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
+    $r = [SunshineVdd.Ccd]::Apply($layout, $flags)
+    if ($r -ne 0) { throw "SetDisplayConfig(stream layout) failed: $(Get-VddWin32ErrorText $r)" }
 }
 
 # ---------------------------------------------------------------------------
