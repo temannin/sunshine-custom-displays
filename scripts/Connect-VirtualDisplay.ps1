@@ -8,10 +8,14 @@
       1. saves the current display layout and driver state to a state file,
       2. adds WIDTHxHEIGHT@FPS to the Virtual Display Driver's vdd_settings.xml if it is missing,
       3. enables the driver's device (restarting it when the settings file changed),
-      4. sets the virtual display to the requested mode and makes it the primary display,
+      4. sets the virtual display to the requested mode and makes it the primary display; without
+         options, it also turns back on every physical display that was on before (Windows may
+         apply a remembered layout with some of them off when the virtual display appears),
       5. optionally deactivates every other display (-DisablePhysicalDisplays), or every physical
          display but one (-KeepOnePhysicalDisplay),
       6. sets the virtual display's Windows scaling for the client resolution (see scaling.json).
+    None of the stream-time layouts are saved to the Windows display database, so Windows never
+    remembers a layout with a physical display turned off.
     If any step fails, the saved layout is restored and the driver is put back the way it was, so the
     physical display stays usable. A scaling failure is only logged; it never stops the stream.
     Disconnect-VirtualDisplay.ps1 undoes a successful run, including the previous scale.
@@ -210,6 +214,9 @@ try {
     $device = Get-VddDevice -HardwareIds $DeviceHardwareId -FriendlyNames $DeviceFriendlyName
     Write-VddLog "Driver device: $($device.FriendlyName) [$($device.InstanceId)] status=$($device.Status)"
     Write-VddDisplayList 'Displays before changes:'
+    $physicalBefore = @{}
+    try { $physicalBefore = Get-VddPhysicalDisplayMap -MonitorIdPattern $MonitorIdPattern } catch { Write-VddLog "Could not list the physical displays: $($_.Exception.Message)" 'WARN' }
+    $keepAllPhysical = -not $DisablePhysicalDisplays -and -not $KeepOnePhysicalDisplay
 
     $state = Read-VddState -StateDirectory $StateDirectory
     if ($state) {
@@ -248,6 +255,10 @@ try {
 
     $vdd = Wait-VirtualDisplay -TimeoutSeconds $DisplayWaitSeconds
     Write-VddLog ('Virtual display: ' + (Format-VddDisplay $vdd))
+    # What Windows did by itself when the virtual display appeared: it applies the layout its
+    # display database remembers for this set of monitors.
+    Write-VddDisplayList 'Displays after the virtual display appeared:'
+    try { Write-VddDatabaseLayout } catch { Write-VddLog "Could not read the Windows display database layout: $($_.Exception.Message)" 'WARN' }
 
     $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, $hz, $true)
     if ($r -ne 0) {
@@ -260,6 +271,36 @@ try {
     $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, $hz, $false)
     if ($r -ne 0) { throw "Setting ${w}x${h}@${hz} on $($vdd.DeviceName) failed ($(Get-VddDispChangeText $r))" }
     Write-VddLog "Set $($vdd.DeviceName) to ${w}x${h}@${hz}"
+
+    # Without options every physical display that was on before connect stays on. Windows may
+    # have turned some off when the virtual display appeared (a layout remembered from an earlier
+    # session), so check each one and, if any is off, apply the saved physical layout plus the
+    # virtual display.
+    $expectedPhysical = @()
+    if ($keepAllPhysical) {
+        try {
+            $match = Get-VddSavedLayoutMatch -State $state -MonitorIdPattern $MonitorIdPattern -DropVirtual
+            $expectedPhysical = @($match.Targets | Select-Object -Unique)
+            $physicalNow = Get-VddPhysicalDisplayMap -VirtualGdiName $vdd.DeviceName -MonitorIdPattern $MonitorIdPattern
+            $offNow = @()
+            foreach ($t in $expectedPhysical) {
+                $c = $null
+                if ($physicalNow.ContainsKey($t)) { $c = $physicalNow[$t] }
+                if (-not $c) { $offNow += $t }
+                Write-VddLog ("Physical display {0}: on before connect; {1} now" -f (Get-VddMonitorIdFromPath $t), (Format-VddPhysicalState $c))
+            }
+            if ($offNow.Count -gt 0) {
+                Write-VddLog "$($offNow.Count) physical display(s) that were on before connect are off now; turning them back on" 'WARN'
+                try {
+                    Set-VddStreamLayout -Match $match -VirtualGdiName $vdd.DeviceName
+                } catch {
+                    Write-VddLog "Could not turn the physical displays back on: $($_.Exception.Message)" 'ERROR'
+                }
+            }
+        } catch {
+            Write-VddLog "Could not check the physical displays: $($_.Exception.Message)" 'WARN'
+        }
+    }
 
     $current = @(Get-VddDisplays | Where-Object { $_.DeviceName -eq $vdd.DeviceName })[0]
     if (-not $current.Primary) {
@@ -305,6 +346,29 @@ try {
     }
     if ($keptPhysical -and -not (@(Get-VddDisplays | Where-Object { $_.Attached -and $_.DeviceName -eq $keptPhysical.GdiName }).Count)) {
         Write-VddLog "The kept physical display $($keptPhysical.MonitorId) ($($keptPhysical.GdiName)) is not on the desktop" 'WARN'
+    }
+    if ($keepAllPhysical) {
+        try {
+            $physicalAfter = Get-VddPhysicalDisplayMap -VirtualGdiName $vdd.DeviceName -MonitorIdPattern $MonitorIdPattern
+            $stillOff = 0
+            foreach ($t in $expectedPhysical) {
+                $b = $null; $a = $null
+                if ($physicalBefore.ContainsKey($t)) { $b = $physicalBefore[$t] }
+                if ($physicalAfter.ContainsKey($t)) { $a = $physicalAfter[$t] }
+                $name = (Get-VddMonitorIdFromPath $t)
+                if ($a) { $name = "$name ($($a.Name))" } elseif ($b) { $name = "$name ($($b.Name))" }
+                $level = 'INFO'
+                if (-not $a) { $level = 'WARN'; $stillOff++ }
+                Write-VddLog ("Physical display {0}: before {1}; after {2}" -f $name, (Format-VddPhysicalState $b), (Format-VddPhysicalState $a)) $level
+            }
+            if ($stillOff -gt 0) {
+                Write-VddLog "$stillOff physical display(s) that were on before connect are still off; the stream goes ahead" 'WARN'
+            } else {
+                Write-VddLog "All $($expectedPhysical.Count) physical display(s) that were on before connect are on"
+            }
+        } catch {
+            Write-VddLog "Could not check the physical displays after the changes: $($_.Exception.Message)" 'WARN'
+        }
     }
 
     # Scaling is best effort: it uses an undocumented Windows API, so a failure is logged and the
