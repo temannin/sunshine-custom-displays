@@ -9,6 +9,7 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 | [install.ps1](install.ps1) | Installs or removes the scripts and Sunshine global prep-command entry. |
 | [scripts/Connect-VirtualDisplay.ps1](scripts/Connect-VirtualDisplay.ps1) | Sunshine do command. Saves the host layout, sets up the virtual display, and applies the selected topology and scale. |
 | [scripts/Disconnect-VirtualDisplay.ps1](scripts/Disconnect-VirtualDisplay.ps1) | Sunshine undo command. Removes the virtual display and restores and verifies the saved layout. |
+| [scripts/Watch-EscapeRecovery.ps1](scripts/Watch-EscapeRecovery.ps1) | Triple-Esc recovery listener. Connect starts it in the background with `-DisablePhysicalDisplays`; it runs undo when Esc is pressed three times on a local keyboard. |
 | [scripts/SunshineVdd.psm1](scripts/SunshineVdd.psm1) | Shared Windows API wrappers, PnP device control, driver XML handling, scaling, logging, and state. |
 | [scripts/scaling.json](scripts/scaling.json) | Default scaling rules. The installer copies the file only if it is missing. |
 
@@ -63,6 +64,41 @@ See the [README](README.md) for installation, streaming modes, and recovery step
   saved layout cannot be applied, it tries Windows' remembered layout, then extend topology.
   Undo verifies the primary display and any still-connected monitors recorded as deactivated.
   Failed undo keeps the state for a retry, and successful undo removes it.
+- With `-DisablePhysicalDisplays`, connect stops any recorded triple-Esc listener before it
+  changes the displays and, after a successful setup, starts `Watch-EscapeRecovery.ps1` as a
+  windowless PowerShell process (`Start-VddEscapeListener`). Sunshine launches prep commands with
+  `CREATE_BREAKAWAY_FROM_JOB` and waits only for the prep process itself, so the listener outlives
+  the do command without delaying the stream. The listener is recorded in
+  `state\esc-listener.json`: its PID, its process start time (so a reused PID is never stopped),
+  and the `-EncodedCommand` that started it. A `Local\` mutex keeps it to one per Windows session.
+  Undo stops the recorded listener first (`Stop-VddEscapeListener`) and, if the restore then
+  fails with the state kept, starts the same command again. Starting or stopping the listener
+  never fails connect or undo; problems are logged as warnings.
+- The listener registers for keyboard Raw Input with `RIDEV_INPUTSINK` on a hidden window owned
+  by a background thread (`SunshineVdd.EscWatch`, inline C#), so a slow PowerShell loop never
+  delays keyboard input and Esc is never swallowed. It counts presses per Raw Input device:
+  input injected with `SendInput` (Sunshine's Win32 input path, keyboard-sharing and remote-control
+  tools) has `hDevice == 0` and is ignored. Sunshine's libvirtualhid keyboard is a real
+  Raw Input device, so when one device produces three presses, the listener walks its PnP parents
+  (`DEVPKEY_Device_Parent`). A device below a `ROOT\` or `SWD\` device other than
+  `ROOT\ACPI_HAL` is treated as software and ignored from then on; anything else, including a
+  device that can't be resolved, counts as local. Auto-repeat (a make code without a break in
+  between) is not counted, and any other key on the same device resets its count.
+- On a triple press, the listener stops its input thread, removes its own record (so undo doesn't
+  stop it), and runs `Disconnect-VirtualDisplay.ps1` in a child process with the connect
+  command's device and monitor parameters. On success it exits. If the state is kept, it writes
+  its record again and listens for a retry. It exits by itself when `state.json` is missing on two
+  checks in a row (writes replace the file, so it can be briefly absent) or names another session,
+  when its record is missing twice or names another PID, and after `-MaxHours` (default 24).
+- Triple-Esc behavior and limits for users: three presses of Esc within `-EscapeWindowSeconds`
+  (default 1.5) on one local keyboard, with no other key on that keyboard in between; holding Esc
+  doesn't count, and Esc still reaches the foreground app, so three quick presses in an app do
+  trigger a restore mid-stream. Windows delivers no keyboard input to the listener while the lock
+  screen, sign-in screen, or a UAC prompt is showing. Keyboards forwarded with `SendInput`
+  (Synergy, Barrier, Input Leap, Mouse without Borders, remote-control tools) and Remote Desktop
+  don't count. A failed restore leaves the listener running for a retry. Every step is logged
+  with the prefix `Esc listener:`, including each keyboard found and how it was classified, and
+  the stop line reports how many presses were counted and ignored.
 - Both scripts log to `%ProgramData%\SunshineVirtualDisplay\logs\sunshine-vdd.log` by default.
   Logs include the display inventory, device status, desktop access, and Windows errors.
   Connect records `Displays after the virtual display appeared` and
@@ -109,6 +145,8 @@ Add parameters after the script path in Sunshine's do or undo command.
 | `-ContinueOnError` | Return exit code 0 after a setup failure so Sunshine can proceed. The default is exit code 1. |
 | `-Scale <percent>`, `-NoScaling` | Set an explicit scale or skip scaling entirely. |
 | `-ScalingConfigPath <path>` | Override the settings file. Default `scaling.json` beside the connect script. |
+| `-NoEscapeRecovery` | With `-DisablePhysicalDisplays`, don't start the triple-Esc recovery listener. |
+| `-EscapeWindowSeconds <seconds>` | With `-DisablePhysicalDisplays`, the time allowed for the three Esc presses. Default 1.5, range 0.3 to 10. |
 
 | Disconnect parameter | Purpose |
 | --- | --- |
@@ -127,7 +165,8 @@ Add parameters after the script path in Sunshine's do or undo command.
 
 ## Manual setup and testing
 
-For manual setup, copy both prep scripts, the module, and `scaling.json` into one directory.
+For manual setup, copy both prep scripts, `Watch-EscapeRecovery.ps1`, the module, and
+`scaling.json` into one directory.
 If you downloaded the files in a browser, run
 `Get-ChildItem C:\ProgramData\SunshineVirtualDisplay | Unblock-File` with the directory you
 used. Add the following commands as the do and undo fields in Sunshine under

@@ -1560,4 +1560,175 @@ function Remove-VddState {
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
 }
 
+# Identifies the session a state file belongs to: its CreatedAt text, or $null when there is no
+# state file. Read as text because PowerShell 7's ConvertFrom-Json turns ISO dates into DateTime.
+function Get-VddStateSessionId {
+    param([Parameter(Mandatory)][string]$StateDirectory)
+    $path = Get-VddStatePath $StateDirectory
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $m = [regex]::Match([IO.File]::ReadAllText($path), '"CreatedAt"\s*:\s*"([^"]*)"')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+
+# ---------------------------------------------------------------------------
+# Triple-Esc recovery listener (Watch-EscapeRecovery.ps1)
+# ---------------------------------------------------------------------------
+# Connect-VirtualDisplay.ps1 -DisablePhysicalDisplays starts the listener as a hidden PowerShell
+# process and records it in esc-listener.json in the state directory: its process ID and start time
+# (so a reused process ID is never mistaken for it) and the encoded command that started it (so
+# Disconnect-VirtualDisplay.ps1 can start it again after a failed restore).
+
+function Get-VddEscapeListenerPath {
+    param([Parameter(Mandatory)][string]$StateDirectory)
+    return (Join-Path $StateDirectory 'esc-listener.json')
+}
+
+function ConvertTo-VddPsLiteral {
+    param([AllowEmptyString()][string]$Value)
+    return "'" + ($Value -replace "'", "''") + "'"
+}
+
+# Builds a -EncodedCommand value that runs $ScriptPath with $Parameters and exits with its exit code.
+# Values can be strings, numbers, booleans (passed as -Name:$true) or arrays of strings.
+function New-VddEncodedCommand {
+    param([Parameter(Mandatory)][string]$ScriptPath, [hashtable]$Parameters = @{})
+    $text = '& ' + (ConvertTo-VddPsLiteral $ScriptPath)
+    foreach ($name in @($Parameters.Keys | Sort-Object)) {
+        $value = $Parameters[$name]
+        if ($null -eq $value) { continue }
+        if ($value -is [bool]) {
+            $text += " -${name}:" + $(if ($value) { '$true' } else { '$false' })
+        } elseif ($value -is [array]) {
+            $items = @($value | ForEach-Object { ConvertTo-VddPsLiteral ([string]$_) })
+            if ($items.Count -gt 0) { $text += " -$name " + ($items -join ',') }
+        } elseif ($value -is [double] -or $value -is [int]) {
+            $text += " -$name " + ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $value))
+        } else {
+            $text += " -$name " + (ConvertTo-VddPsLiteral ([string]$value))
+        }
+    }
+    $text += '; exit $LASTEXITCODE'
+    return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text))
+}
+
+# Starts the PowerShell executable this process runs in, without a window, with -EncodedCommand.
+# Returns the process.
+function Start-VddHiddenPowerShell {
+    param([Parameter(Mandatory)][string]$EncodedCommand)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + $EncodedCommand
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    return [Diagnostics.Process]::Start($psi)
+}
+
+function Read-VddEscapeListenerRecord {
+    param([Parameter(Mandatory)][string]$StateDirectory)
+    $path = Get-VddEscapeListenerPath $StateDirectory
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json)
+}
+
+# Records a listener process. The file is replaced in one step, because the listener reads it
+# every second and exits when it no longer names it.
+function Write-VddEscapeListenerRecord {
+    param(
+        [Parameter(Mandatory)][string]$StateDirectory,
+        [Parameter(Mandatory)][int]$ProcessId,
+        [Parameter(Mandatory)][datetime]$StartTime,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$EncodedCommand
+    )
+    if (-not (Test-Path -LiteralPath $StateDirectory)) { New-Item -ItemType Directory -Path $StateDirectory -Force | Out-Null }
+    $path = Get-VddEscapeListenerPath $StateDirectory
+    $record = [pscustomobject][ordered]@{
+        Pid        = $ProcessId
+        StartTicks = $StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)
+        StartedAt  = $StartTime.ToString('yyyy-MM-dd HH:mm:ss')
+        Command    = $EncodedCommand
+    }
+    $tmp = "$path.tmp"
+    [IO.File]::WriteAllText($tmp, ($record | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $path) { [IO.File]::Replace($tmp, $path, $null) } else { [IO.File]::Move($tmp, $path) }
+}
+
+# The running process a listener record describes, or $null when it has exited (or its process ID
+# now belongs to another process).
+function Get-VddEscapeListenerProcess {
+    param([Parameter(Mandatory)]$Record)
+    $id = 0
+    if (-not [int]::TryParse([string]$Record.Pid, [ref]$id) -or $id -le 0) { return $null }
+    $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if (-not $p) { return $null }
+    try {
+        if ($p.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) -ne [string]$Record.StartTicks) { return $null }
+    } catch {
+        return $null
+    }
+    return $p
+}
+
+# Stops the recorded listener, if it is running, and removes its record. Never stops the calling
+# process. Returns the record of the listener it stopped, or $null.
+function Stop-VddEscapeListener {
+    param([Parameter(Mandatory)][string]$StateDirectory, [string]$Reason = '')
+    $path = Get-VddEscapeListenerPath $StateDirectory
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $record = $null
+    try {
+        $record = Read-VddEscapeListenerRecord -StateDirectory $StateDirectory
+    } catch {
+        Write-VddLog "Triple-Esc listener record $path is unreadable; removing it: $($_.Exception.Message)" 'WARN'
+    }
+    $stopped = $null
+    if ($record) {
+        $p = Get-VddEscapeListenerProcess -Record $record
+        if (-not $p) {
+            Write-VddLog "Triple-Esc listener (pid $($record.Pid)) is no longer running; removing its record"
+        } elseif ($p.Id -eq $PID) {
+            Write-VddLog 'Triple-Esc listener record names this process; removing the record only'
+        } else {
+            Write-VddLog "Stopping the triple-Esc listener (pid $($p.Id))$Reason"
+            try {
+                Stop-Process -Id $p.Id -Force -ErrorAction Stop
+                if (-not $p.WaitForExit(5000)) { Write-VddLog "Triple-Esc listener (pid $($p.Id)) has not exited yet; it exits by itself once its record is gone" 'WARN' }
+                $stopped = $record
+            } catch {
+                Write-VddLog "Could not stop the triple-Esc listener (pid $($p.Id)): $($_.Exception.Message); it exits by itself once its record is gone" 'WARN'
+                $stopped = $record
+            }
+        }
+    }
+    Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    return $stopped
+}
+
+# Starts a listener and records it, after stopping any listener already recorded, so there is never
+# more than one. Pass -ScriptPath and -Parameters for a new listener, or -EncodedCommand (from an
+# earlier record) to start the same listener again. Returns the new process ID.
+function Start-VddEscapeListener {
+    param(
+        [Parameter(Mandatory)][string]$StateDirectory,
+        [string]$ScriptPath,
+        [hashtable]$Parameters = @{},
+        [string]$EncodedCommand
+    )
+    if (-not $EncodedCommand) {
+        if (-not $ScriptPath -or -not (Test-Path -LiteralPath $ScriptPath)) { throw "Listener script not found: $ScriptPath" }
+        $EncodedCommand = New-VddEncodedCommand -ScriptPath $ScriptPath -Parameters $Parameters
+    }
+    [void](Stop-VddEscapeListener -StateDirectory $StateDirectory -Reason ' to replace it')
+    $p = Start-VddHiddenPowerShell -EncodedCommand $EncodedCommand
+    try {
+        Write-VddEscapeListenerRecord -StateDirectory $StateDirectory -ProcessId $p.Id -StartTime $p.StartTime -EncodedCommand $EncodedCommand
+    } catch {
+        # Without a record nothing could stop it, so don't leave it running.
+        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { }
+        throw "Could not record the triple-Esc listener: $($_.Exception.Message)"
+    }
+    Write-VddLog "Started the triple-Esc listener (pid $($p.Id))"
+    return $p.Id
+}
+
 Export-ModuleMember -Function *-Vdd*
