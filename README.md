@@ -30,7 +30,10 @@ irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/ins
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -Uninstall
 ```
 
-In every mode the virtual display becomes primary while streaming.
+That's the whole setup. The installer adds a global prep command to Sunshine and restarts it, so
+there is nothing to configure in Sunshine and no new app to add. Open Moonlight on the client and
+start any app on the host, such as Desktop. The virtual display turns on at the client's
+resolution and refresh rate and becomes primary for the stream.
 
 **End each session with Quit App in Moonlight** so the layout is restored. Closing Moonlight or
 losing the connection leaves the session and virtual display running.
