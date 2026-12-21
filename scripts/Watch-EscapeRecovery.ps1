@@ -12,17 +12,20 @@
     counts only presses from keyboards that are connected to this PC:
       - Esc keys the streaming client sends through SendInput (Sunshine's fallback input path) carry
         no device and are ignored;
-      - Esc keys from Sunshine's virtual keyboard (libvirtualhid) come from a software device; when
-        three of them arrive, the device is identified as software and ignored from then on.
-    Three presses of Esc on one keyboard within -WindowSeconds, with no other key pressed on that
-    keyboard in between (held-down repeats don't count), run Disconnect-VirtualDisplay.ps1, which
+      - Esc keys from Sunshine's virtual keyboard (libvirtualhid) come from a software device, which
+        is recognised the first time it sends a key and ignored.
+    Presses are counted per physical keyboard, whichever of its HID collections reports them. Three
+    presses of Esc on one keyboard within -WindowSeconds, with no other key pressed on that keyboard
+    in between (held-down repeats don't count), run Disconnect-VirtualDisplay.ps1, which
     turns the virtual display off and restores the layout saved when the stream started. Esc still
     reaches the app in the foreground as usual.
 
     The listener exits by itself when the saved state goes away (the session ended or the displays
     were restored), when its record in the state directory is removed or names another listener,
     and after -MaxHours. If the restore fails, it keeps the state and listens again for a retry.
-    Every step goes to the shared log file.
+    Every step goes to the shared log file, including the first 50 key events and every Esc event
+    (up to 500), with the keyboard, its codes and what the event did to the count. The codes of keys
+    that type text are not logged.
 
     Limitations: Windows doesn't deliver keyboard input to it while the lock screen, the sign-in
     screen or a UAC prompt has the keyboard, and software that forwards another computer's keyboard
@@ -74,6 +77,8 @@ if (-not ('SunshineVdd.EscWatch' -as [type])) {
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace SunshineVdd
@@ -82,11 +87,170 @@ namespace SunshineVdd
     {
         public IntPtr Device;
         public string DeviceName;
+        public string Description;
     }
 
-    // Counts Esc presses per keyboard through Raw Input (RIDEV_INPUTSINK, so input arrives whichever
-    // window has the focus) on a hidden window owned by a background thread. Input injected with
-    // SendInput has no device (hDevice == 0) and is never counted. Esc is not swallowed.
+    // A keyboard as Raw Input reports it (often one HID collection of a physical device) and the
+    // PnP devices above it.
+    public class EscKeyboard
+    {
+        public string DeviceName = "";     // \\?\HID#VID_...#...#{884b96c3-...}
+        public string InstanceId = "";     // HID\VID_...\...
+        public string Name = "";
+        public string[] Parents = new string[0]; // the instance ID first, then its parents up to the root
+        // The device whose presses are counted together: the first device above the HID collections
+        // and USB interfaces (one physical keyboard or receiver), so that all of its collections share
+        // one count.
+        public string PhysicalDevice = "";
+        public string Software;            // the first ROOT\ or SWD\ device above it; null for a local keyboard
+        public string Error;               // why it couldn't be identified, if it couldn't
+        public bool Announced;
+
+        public bool IsLocal { get { return Software == null; } }
+
+        public string Label { get { return InstanceId.Length > 0 ? InstanceId : "keyboard " + DeviceName; } }
+
+        public string Describe()
+        {
+            string text = InstanceId.Length > 0 ? (Name.Length > 0 ? Name : "keyboard") + " [" + InstanceId + "]" : "keyboard " + DeviceName;
+            if (Software != null) return text + " (software device below " + Software + ")";
+            if (Error != null) return text + " (could not identify it: " + Error + "; counts as a local keyboard)";
+            if (PhysicalDevice != InstanceId) return text + " (local keyboard, part of " + PhysicalDevice + ")";
+            return text + " (local keyboard)";
+        }
+    }
+
+    // Reads the PnP device tree through cfgmgr32, which takes microseconds per device. (Get-PnpDevice
+    // and Get-PnpDeviceProperty take about half a second per call.)
+    public static class DeviceTree
+    {
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, EntryPoint = "CM_Locate_DevNodeW")]
+        static extern int CM_Locate_DevNode(out uint devInst, string deviceId, uint flags);
+
+        [DllImport("cfgmgr32.dll")]
+        static extern int CM_Get_Parent(out uint parent, uint devInst, uint flags);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, EntryPoint = "CM_Get_Device_IDW")]
+        static extern int CM_Get_Device_ID(uint devInst, StringBuilder buffer, int bufferLen, uint flags);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, EntryPoint = "CM_Get_DevNode_Registry_PropertyW")]
+        static extern int CM_Get_DevNode_Registry_Property(uint devInst, uint property, out uint regType, byte[] buffer, ref uint length, uint flags);
+
+        const int CR_SUCCESS = 0;
+        const uint CM_DRP_DEVICEDESC = 0x01;
+        const uint CM_DRP_FRIENDLYNAME = 0x0D;
+
+        static readonly Regex NamePattern = new Regex(@"^\\\\[?.]\\(.+)#\{[0-9A-Fa-f-]+\}$");
+        static readonly Regex SoftwarePattern = new Regex(@"^(ROOT|SWD)\\", RegexOptions.IgnoreCase);
+        static readonly Regex AcpiRootPattern = new Regex(@"^ROOT\\ACPI_HAL\\", RegexOptions.IgnoreCase);
+        static readonly Regex FunctionPattern = new Regex(@"^HID\\|&MI_[0-9A-F]{2}", RegexOptions.IgnoreCase);
+
+        // PnP instance ID (HID\VID_046D&PID_C31C\7&2A...) from a Raw Input device name
+        // (\\?\HID#VID_046D&PID_C31C#7&2A...#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}), or "".
+        public static string InstanceIdFromName(string deviceName)
+        {
+            Match m = NamePattern.Match(deviceName ?? "");
+            return m.Success ? m.Groups[1].Value.Replace('#', '\\') : "";
+        }
+
+        // Every keyboard sits at the end of a chain of parent devices. A software keyboard (Sunshine's
+        // libvirtualhid keyboard below ROOT\LIBVIRTUALHID, or any other virtual HID driver) descends
+        // from a root-enumerated (ROOT\...) or software (SWD\...) device. A physical one descends from
+        // a bus (USB, Bluetooth, PS/2 or I2C through ACPI), which only leads back to the ACPI root
+        // ROOT\ACPI_HAL\0000. A keyboard that can't be identified counts as local: locking out the
+        // person at the PC is worse than a false trigger.
+        public static void Classify(EscKeyboard keyboard, IList<string> chain)
+        {
+            List<string> ids = new List<string>(chain);
+            keyboard.Parents = ids.ToArray();
+            keyboard.Software = null;
+            foreach (string id in ids)
+            {
+                if (SoftwarePattern.IsMatch(id) && !AcpiRootPattern.IsMatch(id)) { keyboard.Software = id; break; }
+            }
+            if (keyboard.Software == null && keyboard.Error == null && ids.Count < 2) keyboard.Error = "no parent device found";
+            keyboard.PhysicalDevice = ids.Count > 0 ? ids[0] : keyboard.DeviceName;
+            foreach (string id in ids)
+            {
+                if (!FunctionPattern.IsMatch(id)) { keyboard.PhysicalDevice = id; break; }
+            }
+        }
+
+        // Never throws.
+        public static EscKeyboard Resolve(string deviceName)
+        {
+            EscKeyboard keyboard = new EscKeyboard();
+            keyboard.DeviceName = deviceName ?? "";
+            keyboard.InstanceId = InstanceIdFromName(keyboard.DeviceName);
+            List<string> chain = new List<string>();
+            if (keyboard.InstanceId.Length == 0)
+            {
+                keyboard.Error = "device name not recognised";
+            }
+            else
+            {
+                chain.Add(keyboard.InstanceId);
+                try
+                {
+                    uint node;
+                    int cr = CM_Locate_DevNode(out node, keyboard.InstanceId, 0);
+                    if (cr != CR_SUCCESS)
+                    {
+                        keyboard.Error = "device not found (CONFIGRET " + cr + ")";
+                    }
+                    else
+                    {
+                        keyboard.Name = GetName(node);
+                        for (int i = 0; i < 16; i++)
+                        {
+                            uint parent;
+                            if (CM_Get_Parent(out parent, node, 0) != CR_SUCCESS) break;
+                            string id = GetId(parent);
+                            if (id.Length == 0 || id.StartsWith(@"HTREE\ROOT", StringComparison.OrdinalIgnoreCase)) break;
+                            chain.Add(id);
+                            node = parent;
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    keyboard.Error = e.Message;
+                }
+            }
+            try { Classify(keyboard, chain); }
+            catch (Exception e) { keyboard.Error = e.Message; keyboard.Software = null; keyboard.PhysicalDevice = keyboard.DeviceName; }
+            return keyboard;
+        }
+
+        static string GetId(uint node)
+        {
+            StringBuilder buffer = new StringBuilder(512);
+            return CM_Get_Device_ID(node, buffer, buffer.Capacity, 0) == CR_SUCCESS ? buffer.ToString() : "";
+        }
+
+        static string GetName(uint node)
+        {
+            string name = GetString(node, CM_DRP_FRIENDLYNAME);
+            if (name.Length == 0) name = GetString(node, CM_DRP_DEVICEDESC);
+            // DeviceDesc can be an indirect string: @keyboard.inf,%hid.keyboarddevice%;HID Keyboard Device
+            if (name.StartsWith("@") && name.IndexOf(';') >= 0) name = name.Substring(name.LastIndexOf(';') + 1);
+            return name;
+        }
+
+        static string GetString(uint node, uint property)
+        {
+            byte[] buffer = new byte[1024];
+            uint length = (uint)buffer.Length;
+            uint type;
+            if (CM_Get_DevNode_Registry_Property(node, property, out type, buffer, ref length, 0) != CR_SUCCESS) return "";
+            return Encoding.Unicode.GetString(buffer, 0, (int)Math.Min(length, (uint)buffer.Length)).TrimEnd('\0');
+        }
+    }
+
+    // Counts Esc presses per physical keyboard through Raw Input (RIDEV_INPUTSINK, so input arrives
+    // whichever window has the focus) on a hidden window owned by a background thread. Input injected
+    // with SendInput has no device (hDevice == 0) and is never counted, nor is input from software
+    // keyboards. Esc is not swallowed.
     public static class EscWatch
     {
         delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -134,6 +298,14 @@ namespace SunshineVdd
         {
             public IntPtr hDevice;
             public uint dwType;
+        }
+
+        class PhysicalState
+        {
+            public readonly List<uint> Presses = new List<uint>();
+            public bool EscDown;
+            public bool SeenEsc;
+            public uint LastEsc;
         }
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "RegisterClassExW")]
@@ -196,26 +368,45 @@ namespace SunshineVdd
         const uint RIM_TYPEKEYBOARD = 1;
         const ushort RI_KEY_BREAK = 0x01;
         const ushort RI_KEY_E0 = 0x02;
+        const ushort RI_KEY_E1 = 0x04;
         const ushort VK_ESCAPE = 0x1B;
         const ushort SCANCODE_ESCAPE = 0x01;
+        const ushort KEYBOARD_OVERRUN_MAKE_CODE = 0xFF;
+        const ushort VK_NONE = 0xFF;
         const int Required = 3;
+        // A second Esc press without a release in between is auto-repeat if it follows the previous one
+        // within this time (the longest Windows repeat delay is 1 s). After a longer gap the release was
+        // lost (for example during a desktop switch) and it counts as a new press.
+        const uint RepeatMs = 1100;
+        // An Esc press this soon after the previous one on the same physical keyboard is the same key
+        // press, reported again by another of its collections or by a bouncing switch.
+        const uint DuplicateMs = 50;
+        // Diagnostic log: the first key events of the listener, and Esc events up to a limit.
+        const int MaxLoggedEvents = 50;
+        const int MaxLoggedEsc = 500;
 
         static readonly object Sync = new object();
-        static readonly Dictionary<IntPtr, List<uint>> Presses = new Dictionary<IntPtr, List<uint>>();
-        static readonly Dictionary<IntPtr, bool> EscDown = new Dictionary<IntPtr, bool>();
-        static readonly Dictionary<IntPtr, bool> Ignored = new Dictionary<IntPtr, bool>(); // a set (HashSet needs System.Core)
+        static readonly Dictionary<string, PhysicalState> States = new Dictionary<string, PhysicalState>();
+        static readonly Dictionary<IntPtr, EscKeyboard> Devices = new Dictionary<IntPtr, EscKeyboard>();
+        static readonly List<string> PendingLog = new List<string>();
         static WndProcDelegate wndProc;
         static Thread worker;
         static uint workerThreadId;
         static ManualResetEvent started;
         static string startError;
         static uint windowMs = 1500;
+        static uint startTick;
+        static int loggedEsc;
+        static bool eventLimitLogged;
+        static bool escLimitLogged;
         static EscTrigger trigger;
 
         // Set when one keyboard produced three Esc presses within the window. TakeTrigger resets it.
         public static readonly ManualResetEvent Triggered = new ManualResetEvent(false);
 
-        // Esc presses seen: from keyboards that count, injected (no device), and from ignored devices.
+        // Key events received, and Esc presses seen: from keyboards that count, injected (no device),
+        // and from software keyboards.
+        public static int KeyEvents;
         public static int CountedPresses;
         public static int InjectedPresses;
         public static int IgnoredPresses;
@@ -235,10 +426,10 @@ namespace SunshineVdd
             lock (Sync)
             {
                 windowMs = (uint)Math.Max(100, windowMilliseconds);
-                Presses.Clear();
-                EscDown.Clear();
+                States.Clear();
                 trigger = null;
                 Triggered.Reset();
+                startTick = unchecked((uint)Environment.TickCount);
             }
             startError = null;
             LastError = null;
@@ -275,17 +466,18 @@ namespace SunshineVdd
             }
         }
 
-        // Stops counting presses from a device (for example Sunshine's virtual keyboard).
-        public static void Ignore(IntPtr device)
+        // Returns and clears the log lines written by the input thread.
+        public static string[] TakeLog()
         {
             lock (Sync)
             {
-                Ignored[device] = true;
-                Presses.Remove(device);
+                string[] lines = PendingLog.ToArray();
+                PendingLog.Clear();
+                return lines;
             }
         }
 
-        // Device names (\\?\HID#...) of every keyboard Raw Input knows about.
+        // Describes every keyboard Raw Input knows about that hasn't been described yet.
         public static List<string> ListKeyboards()
         {
             List<string> result = new List<string>();
@@ -301,7 +493,14 @@ namespace SunshineVdd
                 for (uint i = 0; i < got; i++)
                 {
                     RAWINPUTDEVICELIST d = (RAWINPUTDEVICELIST)Marshal.PtrToStructure(new IntPtr(buffer.ToInt64() + i * size), typeof(RAWINPUTDEVICELIST));
-                    if (d.dwType == RIM_TYPEKEYBOARD) result.Add(GetDeviceName(d.hDevice));
+                    if (d.dwType != RIM_TYPEKEYBOARD) continue;
+                    lock (Sync)
+                    {
+                        EscKeyboard kb = Lookup(d.hDevice);
+                        if (kb.Announced) continue;
+                        kb.Announced = true;
+                        result.Add(kb.Describe());
+                    }
                 }
             }
             finally
@@ -335,6 +534,19 @@ namespace SunshineVdd
             {
                 return "";
             }
+        }
+
+        // Call with Sync held.
+        static EscKeyboard Lookup(IntPtr device)
+        {
+            EscKeyboard kb;
+            if (!Devices.TryGetValue(device, out kb))
+            {
+                kb = DeviceTree.Resolve(GetDeviceName(device));
+                if (kb.PhysicalDevice.Length == 0) kb.PhysicalDevice = "device 0x" + device.ToInt64().ToString("X");
+                Devices[device] = kb;
+            }
+            return kb;
         }
 
         static void Run()
@@ -424,8 +636,8 @@ namespace SunshineVdd
                 ushort makeCode = (ushort)Marshal.ReadInt16(buffer, k);
                 ushort flags = (ushort)Marshal.ReadInt16(buffer, k + 2);
                 ushort vkey = (ushort)Marshal.ReadInt16(buffer, k + 6);
-                bool isEsc = vkey == VK_ESCAPE || (makeCode == SCANCODE_ESCAPE && (flags & RI_KEY_E0) == 0);
-                OnKey(device, isEsc, (flags & RI_KEY_BREAK) != 0, unchecked((uint)Environment.TickCount));
+                uint message = (uint)Marshal.ReadInt32(buffer, k + 8);
+                OnKey(device, makeCode, flags, vkey, message, unchecked((uint)Environment.TickCount));
             }
             finally
             {
@@ -433,54 +645,147 @@ namespace SunshineVdd
             }
         }
 
-        static void OnKey(IntPtr device, bool isEsc, bool isRelease, uint now)
+        // Esc by its virtual key, or by its scan code: some keyboard collections report VKey 0xFF
+        // (no virtual key) or another value with scan code 0x01.
+        static bool IsEscape(ushort makeCode, ushort flags, ushort vkey)
+        {
+            return vkey == VK_ESCAPE || (makeCode == SCANCODE_ESCAPE && (flags & (RI_KEY_E0 | RI_KEY_E1)) == 0);
+        }
+
+        // Reports with no key in them (keyboard overrun, or no scan code and no virtual key), which
+        // some keyboards send between real key presses. They don't break an Esc sequence.
+        static bool IsNoKey(ushort makeCode, ushort vkey)
+        {
+            return makeCode == 0 || makeCode == KEYBOARD_OVERRUN_MAKE_CODE || vkey == 0 || vkey == VK_NONE;
+        }
+
+        // Keys that type text. Their codes are not written to the log.
+        static bool IsTypingKey(ushort vkey)
+        {
+            return vkey == 0x20 || (vkey >= 0x30 && vkey <= 0x39) || (vkey >= 0x41 && vkey <= 0x5A) ||
+                (vkey >= 0x60 && vkey <= 0x6F) || (vkey >= 0xBA && vkey <= 0xC0) || (vkey >= 0xDB && vkey <= 0xDF) || vkey == 0xE2;
+        }
+
+        static void OnKey(IntPtr device, ushort makeCode, ushort flags, ushort vkey, uint message, uint now)
         {
             lock (Sync)
             {
+                KeyEvents++;
+                bool isEsc = IsEscape(makeCode, flags, vkey);
+                bool isRelease = (flags & RI_KEY_BREAK) != 0;
+                string label;
+                string decision;
                 if (device == IntPtr.Zero)
                 {
+                    label = "no device (injected with SendInput)";
                     if (isEsc && !isRelease) InjectedPresses++;
-                    return;
+                    decision = "ignored: injected input";
                 }
-                if (Ignored.ContainsKey(device))
+                else
                 {
-                    if (isEsc && !isRelease) IgnoredPresses++;
-                    return;
+                    EscKeyboard kb = Lookup(device);
+                    label = kb.Label;
+                    if (!kb.Announced)
+                    {
+                        kb.Announced = true;
+                        PendingLog.Add("keyboard: " + kb.Describe());
+                    }
+                    if (!kb.IsLocal)
+                    {
+                        if (isEsc && !isRelease) IgnoredPresses++;
+                        decision = "ignored: software keyboard";
+                    }
+                    else
+                    {
+                        decision = Count(device, kb, isEsc, isRelease, makeCode, vkey, now);
+                    }
                 }
-                List<uint> times;
-                if (!isEsc)
-                {
-                    // Another key on the same keyboard breaks the sequence.
-                    if (!isRelease && Presses.TryGetValue(device, out times)) times.Clear();
-                    return;
-                }
-                if (isRelease)
-                {
-                    EscDown[device] = false;
-                    return;
-                }
-                bool down;
-                if (EscDown.TryGetValue(device, out down) && down) return; // held down: auto-repeat
-                EscDown[device] = true;
-                CountedPresses++;
-                if (!Presses.TryGetValue(device, out times))
-                {
-                    times = new List<uint>();
-                    Presses[device] = times;
-                }
-                uint window = windowMs;
-                times.RemoveAll(delegate(uint t) { return unchecked(now - t) > window; });
-                times.Add(now);
-                if (times.Count >= Required && trigger == null)
-                {
-                    times.Clear();
-                    EscTrigger fired = new EscTrigger();
-                    fired.Device = device;
-                    fired.DeviceName = GetDeviceName(device);
-                    trigger = fired;
-                    Triggered.Set();
-                }
+                LogKey(label, isEsc, isRelease, makeCode, flags, vkey, message, now, decision);
             }
+        }
+
+        // Call with Sync held. Returns what the event did, for the log.
+        static string Count(IntPtr device, EscKeyboard kb, bool isEsc, bool isRelease, ushort makeCode, ushort vkey, uint now)
+        {
+            PhysicalState state;
+            if (!States.TryGetValue(kb.PhysicalDevice, out state))
+            {
+                state = new PhysicalState();
+                States[kb.PhysicalDevice] = state;
+            }
+            if (!isEsc)
+            {
+                if (IsNoKey(makeCode, vkey)) return "no key in this report: ignored";
+                if (isRelease) return "another key released: ignored";
+                // Another key on the same keyboard breaks the sequence.
+                int had = state.Presses.Count;
+                state.Presses.Clear();
+                return had > 0 ? "another key pressed: Esc count reset from " + had + " to 0" : "another key pressed";
+            }
+            if (isRelease)
+            {
+                state.EscDown = false;
+                return "Esc released";
+            }
+            string note = "";
+            uint since = unchecked(now - state.LastEsc);
+            if (state.EscDown && since <= RepeatMs)
+            {
+                state.LastEsc = now;
+                return "Esc held down (auto-repeat): not counted";
+            }
+            if (state.SeenEsc && since <= DuplicateMs)
+                return "Esc press reported again within " + DuplicateMs + " ms (another part of the same keyboard, or switch bounce): not counted";
+            if (state.EscDown) note = " (no release seen since the previous Esc press, so this is a new press)";
+            state.EscDown = true;
+            state.SeenEsc = true;
+            state.LastEsc = now;
+            CountedPresses++;
+            uint window = windowMs;
+            state.Presses.RemoveAll(delegate(uint t) { return unchecked(now - t) > window; });
+            state.Presses.Add(now);
+            if (state.Presses.Count >= Required)
+            {
+                if (trigger != null) return "Esc press counted; a restore is already pending" + note;
+                state.Presses.Clear();
+                EscTrigger fired = new EscTrigger();
+                fired.Device = device;
+                fired.DeviceName = kb.DeviceName;
+                fired.Description = kb.Describe();
+                trigger = fired;
+                Triggered.Set();
+                return "Esc press " + Required + " of " + Required + " within " + window + " ms: restoring" + note;
+            }
+            return "Esc press " + state.Presses.Count + " of " + Required + " within " + window + " ms" + note;
+        }
+
+        // Call with Sync held. Logs the first MaxLoggedEvents key events and up to MaxLoggedEsc Esc events.
+        static void LogKey(string label, bool isEsc, bool isRelease, ushort makeCode, ushort flags, ushort vkey, uint message, uint now, string decision)
+        {
+            bool early = KeyEvents <= MaxLoggedEvents;
+            if (!early && !(isEsc && loggedEsc < MaxLoggedEsc))
+            {
+                if (!isEsc && !eventLimitLogged)
+                {
+                    eventLimitLogged = true;
+                    PendingLog.Add("key events: the first " + MaxLoggedEvents + " were logged; from now on only Esc events are");
+                }
+                else if (isEsc && !escLimitLogged)
+                {
+                    escLimitLogged = true;
+                    PendingLog.Add("key events: " + MaxLoggedEsc + " Esc events were logged; no more key events are");
+                }
+                return;
+            }
+            if (isEsc) loggedEsc++;
+            string key;
+            if (!isEsc && IsTypingKey(vkey))
+                key = "a typing key " + (isRelease ? "up" : "down") + " (codes not logged)";
+            else
+                key = string.Format("{0} {1}, make 0x{2:X2} flags 0x{3:X} vkey 0x{4:X2} message 0x{5:X}",
+                    isEsc ? "Esc" : "key", isRelease ? "up" : "down", makeCode, flags, vkey, message);
+            PendingLog.Add(string.Format("key event {0} at +{1} ms from {2}: {3}: {4}",
+                KeyEvents, unchecked(now - startTick), label, key, decision));
         }
     }
 }
@@ -492,62 +797,12 @@ function Write-ListenerLog {
     Write-VddLog "Esc listener: $Message" $Level
 }
 
-# PnP instance ID (HID\VID_046D&PID_C31C\7&2A...) from a Raw Input device name
-# (\\?\HID#VID_046D&PID_C31C#7&2A...#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}).
-function Get-InstanceIdFromDeviceName {
-    param([string]$DeviceName)
-    $m = [regex]::Match([string]$DeviceName, '^\\\\[?.]\\(.+)#\{[0-9A-Fa-f-]+\}$')
-    if (-not $m.Success) { return '' }
-    return ($m.Groups[1].Value -replace '#', '\')
-}
-
-# Works out whether a keyboard is connected to this PC. Every keyboard sits at the end of a chain
-# of parent devices. A software keyboard (Sunshine's libvirtualhid keyboard below ROOT\LIBVIRTUALHID,
-# or any other virtual HID driver) descends from a root-enumerated (ROOT\...) or software (SWD\...)
-# device. A physical one descends from a bus (USB, Bluetooth, PS/2 or I2C through ACPI), which only
-# leads back to the ACPI root ROOT\ACPI_HAL\0000. A keyboard that can't be identified counts as
-# physical: locking out the person at the PC is worse than a false trigger.
-$script:KeyboardInfo = @{}
-function Get-KeyboardInfo {
-    param([string]$DeviceName)
-    if ($script:KeyboardInfo.ContainsKey($DeviceName)) { return $script:KeyboardInfo[$DeviceName] }
-    $id = Get-InstanceIdFromDeviceName $DeviceName
-    $name = ''
-    $chain = @()
-    $why = ''
-    if (-not $id) {
-        $why = 'device name not recognised'
-    } else {
-        try { $name = [string](Get-PnpDevice -InstanceId $id -ErrorAction Stop).FriendlyName } catch { }
-        $current = $id
-        for ($i = 0; $i -lt 16 -and $current; $i++) {
-            $chain += $current
-            $parent = $null
-            try { $parent = [string](Get-PnpDeviceProperty -InstanceId $current -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop).Data } catch {
-                if ($i -eq 0) { $why = "parent device unknown ($($_.Exception.Message))" }
-                break
-            }
-            if (-not $parent -or $parent -like 'HTREE\ROOT*') { break }
-            $current = $parent
-        }
-    }
-    $software = @($chain | Where-Object { ($_ -match '^(ROOT|SWD)\\') -and ($_ -notmatch '^ROOT\\ACPI_HAL\\') })
-    $physical = $software.Count -eq 0
-    if ($physical -and -not $why -and $chain.Count -lt 2) { $why = 'no parent device found' }
-    $label = $name
-    if (-not $label) { $label = 'keyboard' }
-    $text = "$label [$id]"
-    if (-not $id) { $text = "keyboard $DeviceName" }
-    if ($software.Count -gt 0) {
-        $text += " (software device below $($software[0]))"
-    } elseif ($why) {
-        $text += " (could not identify it: $why; counts as a local keyboard)"
-    } else {
-        $text += ' (local keyboard)'
-    }
-    $info = [pscustomobject]@{ Physical = $physical; Text = $text }
-    $script:KeyboardInfo[$DeviceName] = $info
-    return $info
+# Writes the lines the input thread queued: keyboards seen for the first time and key events (the
+# first 50 of the listener, then Esc events only, up to 500).
+function Write-KeyEventLog {
+    try {
+        foreach ($line in @([SunshineVdd.EscWatch]::TakeLog())) { Write-ListenerLog $line }
+    } catch { }
 }
 
 # Runs Disconnect-VirtualDisplay.ps1 in a separate PowerShell process (it ends with `exit`) and
@@ -627,23 +882,21 @@ try {
     $reason = Get-ExitReason
     if ($reason) { Write-ListenerLog "exiting before it started listening: $reason"; return }
 
-    foreach ($kb in @([SunshineVdd.EscWatch]::ListKeyboards())) { Write-ListenerLog ('keyboard: ' + (Get-KeyboardInfo $kb).Text) }
-
+    # Listen first: describing the keyboards must not delay it.
     $err = [SunshineVdd.EscWatch]::Start([int]($WindowSeconds * 1000))
     if ($err) { throw "could not listen for keyboard input: $err" }
     Write-ListenerLog "listening: press Esc 3 times within $WindowSeconds s on a keyboard connected to this PC to restore the physical displays"
+    try {
+        foreach ($text in @([SunshineVdd.EscWatch]::ListKeyboards())) { Write-ListenerLog "keyboard: $text" }
+    } catch { Write-ListenerLog "could not list the keyboards: $($_.Exception.Message)" 'WARN' }
 
     while ($true) {
-        if ([SunshineVdd.EscWatch]::Triggered.WaitOne(1000)) {
+        $fired = [SunshineVdd.EscWatch]::Triggered.WaitOne(1000)
+        Write-KeyEventLog
+        if ($fired) {
             $trigger = [SunshineVdd.EscWatch]::TakeTrigger()
             if (-not $trigger) { continue }
-            $kb = Get-KeyboardInfo $trigger.DeviceName
-            if (-not $kb.Physical) {
-                Write-ListenerLog "ignoring Esc pressed 3 times on $($kb.Text), and any more Esc presses from it: it is not a keyboard connected to this PC (Sunshine's virtual input)"
-                [SunshineVdd.EscWatch]::Ignore($trigger.Device)
-                continue
-            }
-            Write-ListenerLog "Esc pressed 3 times within $WindowSeconds s on $($kb.Text): restoring the physical displays" 'WARN'
+            Write-ListenerLog "Esc pressed 3 times within $WindowSeconds s on $($trigger.Description): restoring the physical displays" 'WARN'
             [SunshineVdd.EscWatch]::Stop()
             # Drop the record first, so Disconnect-VirtualDisplay.ps1 doesn't stop this process.
             Remove-OwnRecord
@@ -690,9 +943,10 @@ try {
 } finally {
     try { [SunshineVdd.EscWatch]::Stop() } catch { }
     Remove-OwnRecord
+    Write-KeyEventLog
     try {
-        Write-ListenerLog ('stopped; Esc presses counted: {0}, ignored as injected input: {1}, ignored from software keyboards: {2}' -f
-            [SunshineVdd.EscWatch]::CountedPresses, [SunshineVdd.EscWatch]::InjectedPresses, [SunshineVdd.EscWatch]::IgnoredPresses)
+        Write-ListenerLog ('stopped; key events: {0}, Esc presses counted: {1}, ignored as injected input: {2}, ignored from software keyboards: {3}' -f
+            [SunshineVdd.EscWatch]::KeyEvents, [SunshineVdd.EscWatch]::CountedPresses, [SunshineVdd.EscWatch]::InjectedPresses, [SunshineVdd.EscWatch]::IgnoredPresses)
     } catch { }
     if ($mutex) {
         if ($ownsMutex) { try { $mutex.ReleaseMutex() } catch { } }

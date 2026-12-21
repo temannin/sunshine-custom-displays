@@ -76,14 +76,19 @@ See the [README](README.md) for installation, streaming modes, and recovery step
   never fails connect or undo; problems are logged as warnings.
 - The listener registers for keyboard Raw Input with `RIDEV_INPUTSINK` on a hidden window owned
   by a background thread (`SunshineVdd.EscWatch`, inline C#), so a slow PowerShell loop never
-  delays keyboard input and Esc is never swallowed. It counts presses per Raw Input device:
-  input injected with `SendInput` (Sunshine's Win32 input path, keyboard-sharing and remote-control
-  tools) has `hDevice == 0` and is ignored. Sunshine's libvirtualhid keyboard is a real
-  Raw Input device, so when one device produces three presses, the listener walks its PnP parents
-  (`DEVPKEY_Device_Parent`). A device below a `ROOT\` or `SWD\` device other than
-  `ROOT\ACPI_HAL` is treated as software and ignored from then on; anything else, including a
-  device that can't be resolved, counts as local. Auto-repeat (a make code without a break in
-  between) is not counted, and any other key on the same device resets its count.
+  delays keyboard input and Esc is never swallowed. It starts listening before it lists the
+  keyboards. Input injected with `SendInput` (Sunshine's Win32 input path, keyboard-sharing and
+  remote-control tools) has `hDevice == 0` and is ignored. Sunshine's libvirtualhid keyboard is a
+  real Raw Input device, so the listener walks each device's PnP parents with cfgmgr32
+  (`CM_Get_Parent`, cached per device) when it lists the keyboards or first gets input from one.
+  A device below a `ROOT\` or `SWD\` device other than `ROOT\ACPI_HAL` is treated as software and
+  ignored; anything else, including a device that can't be resolved, counts as local. Presses are
+  counted per physical device, the first parent that is neither a `HID\` collection nor a USB
+  interface (`&MI_xx`), so all collections of one keyboard share a count. Esc is VKey `0x1B` or
+  scan code `0x01` without `E0`/`E1`. Auto-repeat (a make without a break within 1.1 s of the
+  previous one) and a second press within 50 ms (a sibling collection reporting it again, or
+  switch bounce) are not counted. Any other key press on the same physical device resets the
+  count; key releases and reports with no key (scan code `0`/`0xFF` or VKey `0`/`0xFF`) don't.
 - On a triple press, the listener stops its input thread, removes its own record (so undo doesn't
   stop it), and runs `Disconnect-VirtualDisplay.ps1` in a child process with the connect
   command's device and monitor parameters. On success it exits. If the state is kept, it writes
@@ -97,8 +102,10 @@ See the [README](README.md) for installation, streaming modes, and recovery step
   screen, sign-in screen, or a UAC prompt is showing. Keyboards forwarded with `SendInput`
   (Synergy, Barrier, Input Leap, Mouse without Borders, remote-control tools) and Remote Desktop
   don't count. A failed restore leaves the listener running for a retry. Every step is logged
-  with the prefix `Esc listener:`, including each keyboard found and how it was classified, and
-  the stop line reports how many presses were counted and ignored.
+  with the prefix `Esc listener:`, including each keyboard found and how it was classified, the
+  first 50 key events and up to 500 Esc events (device, codes and the counting decision; codes of
+  text-typing keys are left out), and the stop line reports how many key events arrived and how
+  many presses were counted and ignored.
 - Both scripts log to `%ProgramData%\SunshineVirtualDisplay\logs\sunshine-vdd.log` by default.
   Logs include the display inventory, device status, desktop access, and Windows errors.
   Connect records `Displays after the virtual display appeared` and
