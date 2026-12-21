@@ -102,10 +102,11 @@ See the [README](README.md) for installation, streaming modes, and recovery step
   screen, sign-in screen, or a UAC prompt is showing. Keyboards forwarded with `SendInput`
   (Synergy, Barrier, Input Leap, Mouse without Borders, remote-control tools) and Remote Desktop
   don't count. A failed restore leaves the listener running for a retry. Every step is logged
-  with the prefix `Esc listener:`, including each keyboard found and how it was classified, the
-  first 50 key events and up to 500 Esc events (device, codes and the counting decision; codes of
-  text-typing keys are left out), and the stop line reports how many key events arrived and how
-  many presses were counted and ignored.
+  with the prefix `Esc listener:`, including each keyboard found and how it was classified and up
+  to 500 Esc events (device, codes and the counting decision). Other key events are only counted
+  per keyboard, in a line every 30 s, before a restore, and at stop. With `-EscapeRecoveryDebug`
+  the first 50 key events of every kind are logged one by one too (text keys without codes). The
+  stop line reports how many key events arrived and how many presses were counted and ignored.
 - Both scripts log to `%ProgramData%\SunshineVirtualDisplay\logs\sunshine-vdd.log` by default.
   Logs include the display inventory, device status, desktop access, and Windows errors.
   Connect records `Displays after the virtual display appeared` and
@@ -154,6 +155,7 @@ Add parameters after the script path in Sunshine's do or undo command.
 | `-ScalingConfigPath <path>` | Override the settings file. Default `scaling.json` beside the connect script. |
 | `-NoEscapeRecovery` | With `-DisablePhysicalDisplays`, don't start the triple-Esc recovery listener. |
 | `-EscapeWindowSeconds <seconds>` | With `-DisablePhysicalDisplays`, the time allowed for the three Esc presses. Default 1.5, range 0.3 to 10. |
+| `-EscapeRecoveryDebug` | With `-DisablePhysicalDisplays`, the listener also logs the first 50 key events of every kind, not only Esc events. |
 
 | Disconnect parameter | Purpose |
 | --- | --- |

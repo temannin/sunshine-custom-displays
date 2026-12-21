@@ -59,6 +59,9 @@ static class EscWatchTests
         SetField("loggedEsc", 0);
         SetField("eventLimitLogged", false);
         SetField("escLimitLogged", false);
+        ((IDictionary)Field("OtherKeys")).Clear();
+        ((IList)Field("OtherKeyOrder")).Clear();
+        EscWatch.LogAllKeys = false;
         EscWatch.KeyEvents = 0;
         EscWatch.CountedPresses = 0;
         EscWatch.InjectedPresses = 0;
@@ -196,7 +199,10 @@ static class EscWatchTests
         Key(holtek, 0x1E, 0, 0x41); Key(holtek, 0x1E, Break, 0x41); Wait(100);
         Esc(holtek);
         Check(!Fired(), "another key press resets the count");
-        Check(Log().Contains("another key pressed: Esc count reset from 2 to 0"), "reset logged");
+        log = Log();
+        Check(log.Contains("Esc press 1 of 3 within 1500 ms (another key pressed on this keyboard reset the earlier count of 2)"), "the reset is noted on the next Esc press");
+        Check(!log.Contains("another key pressed:"), "other key events are not logged one by one by default");
+        Check(EscWatch.TakeOtherKeySummary() == "2 other key events (2 from " + HoltekNkro[0] + ")", "other key events are counted per keyboard");
         Wait(200); Esc(holtek); Wait(200); Esc(holtek);
         Check(Fired(), "three presses after the reset trigger");
 
@@ -268,22 +274,42 @@ static class EscWatchTests
         log = Log();
         Check(log.Contains("software device below ROOT\\LIBVIRTUALHID\\0000") && log.Contains("ignored: software keyboard"), "libvirtualhid logged as software");
 
-        // ---- Diagnostic log limits ----
+        // ---- Diagnostic log: Esc events by default ----
         Reset(1500);
+        holtek = Add(11, HoltekNkro);
+        razer = Add(20, RazerMouseKb);
+        Key(holtek, 0x1E, 0, 0x41); Key(holtek, 0x1E, Break, 0x41);
+        Key(holtek, 0x3B, 0, 0x70); // F1
+        Key(razer, 0x2E, 0, 0x43);
+        Key(IntPtr.Zero, 0x1E, 0, 0x41);
+        Esc(holtek);
+        log = Log();
+        Check(Count(log, "key event ") == 2 && log.Contains("Esc down, make 0x01"), "only Esc events are logged one by one, got " + Count(log, "key event "));
+        Check(!log.Contains("vkey 0x41") && !log.Contains("vkey 0x70") && !log.Contains("typing key"), "other keys are not logged one by one");
+        Check(EscWatch.TakeOtherKeySummary() == "5 other key events (3 from " + HoltekNkro[0] + ", 1 from " + RazerMouseKb[0] + ", 1 from no device (injected with SendInput))",
+            "other key events are summed per keyboard");
+        Check(EscWatch.TakeOtherKeySummary() == null, "the summary is cleared once taken");
+        for (int i = 0; i < 600; i++) { Wait(2000); Esc(holtek); }
+        log = Log();
+        Check(Count(log, "key event ") == 498, "Esc events are logged up to 500, got " + Count(log, "key event "));
+        Check(Count(log, "500 Esc events were logged; no more are") == 1, "Esc limit noted once");
+
+        // ---- Diagnostic log: every key with LogAllKeys (-LogKeyEvents) ----
+        Reset(1500);
+        EscWatch.LogAllKeys = true;
         holtek = Add(11, HoltekNkro);
         Key(holtek, 0x1E, 0, 0x41);
         Key(holtek, 0x3B, 0, 0x70); // F1
         log = Log();
-        Check(log.Contains("a typing key down (codes not logged)") && !log.Contains("vkey 0x41"), "typing keys are logged without codes");
-        Check(log.Contains("key down, make 0x3B flags 0x0 vkey 0x70"), "other keys are logged with codes");
+        Check(log.Contains("a typing key down (codes not logged)") && !log.Contains("vkey 0x41"), "debug: typing keys are logged without codes");
+        Check(log.Contains("key down, make 0x3B flags 0x0 vkey 0x70"), "debug: other keys are logged with codes");
         for (int i = 0; i < 100; i++) { Key(holtek, 0x3B, 0, 0x70); Key(holtek, 0x3B, Break, 0x70); }
         log = Log();
-        Check(Count(log, "key event ") == 48, "only the first 50 key events are logged, got " + Count(log, "key event "));
-        Check(log.Contains("the first 50 were logged; from now on only Esc events are"), "event limit noted once");
-        for (int i = 0; i < 600; i++) { Wait(2000); Esc(holtek); }
-        log = Log();
-        Check(Count(log, "key event ") == 500, "Esc events are logged up to 500, got " + Count(log, "key event "));
-        Check(Count(log, "500 Esc events were logged; no more key events are") == 1, "Esc limit noted once");
+        Check(Count(log, "key event ") == 48, "debug: only the first 50 key events are logged, got " + Count(log, "key event "));
+        Check(Count(log, "the first 50 were logged; from now on only Esc events are") == 1, "debug: event limit noted once");
+        Check(EscWatch.TakeOtherKeySummary() == "152 other key events (152 from " + HoltekNkro[0] + ")", "debug: later other key events are counted");
+        Esc(holtek);
+        Check(Count(Log(), "key event ") == 2, "debug: Esc events are still logged after the limit");
 
         Console.WriteLine(string.Format("{0} passed, {1} failed", passes, failures));
         Environment.Exit(failures == 0 ? 0 : 1);
