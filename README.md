@@ -66,4 +66,15 @@ Scaling on the virtual display follows `C:\ProgramData\SunshineVirtualDisplay\sc
 applies. Set `"enabled": false` to turn it off, or add `-Scale <percent>` or `-NoScaling` to the
 do command.
 
+## Mods
+
+Mods are optional scripts that run when a session starts and ends. All are off by default. Turn one
+on by setting `"enabled": true` in `C:\ProgramData\SunshineVirtualDisplay\mods.json` (kept across
+updates; edit it as administrator).
+
+- **`runelite-stretched-mode`** turns on RuneLite's Stretched Mode plugin for the session, then puts
+  the previous setting back on Quit App. It edits the active RuneLite profile; set `profile` to a
+  name to use another. RuneLite reads the setting at startup, so start it after connecting, for
+  example as its own app in Sunshine. A client that is already open needs a restart.
+
 Parameters, uninstall details, and internals are in [AGENTS.md](AGENTS.md).

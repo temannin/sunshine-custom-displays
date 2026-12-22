@@ -16,6 +16,7 @@
     5. Checks that no virtual display is left on the desktop, that the saved primary display is
        primary again, and that every monitor the connect script turned off
        (-DisablePhysicalDisplays, -KeepOnePhysicalDisplay) and that is still connected is back on.
+    6. Undoes the mods that ran on connect (see mods.json), whether or not the restore worked.
     Any failure exits with code 1 and keeps the saved state for a retry.
 
     Sunshine runs this only when the app session ends (Quit in Moonlight, closing the app in the
@@ -132,6 +133,7 @@ try {
         } elseif (@(Get-VddAttachedVirtualDisplays $AdapterName $MonitorIdPattern).Count -gt 0) {
             Write-VddLog 'A virtual display is on the desktop, but without saved state it is left alone; run with -DisableDriver to remove it' 'WARN'
         }
+        Invoke-VddMods -Phase Disconnect -ScriptDirectory $scriptDir -StateDirectory $StateDirectory
         Write-VddLog '===== Disconnect-VirtualDisplay done ====='
         exit 0
     }
@@ -245,6 +247,7 @@ try {
     if ($failures.Count -gt 0) { throw ('Restore incomplete: ' + ($failures -join '; ')) }
 
     Remove-VddState -StateDirectory $StateDirectory
+    Invoke-VddMods -Phase Disconnect -ScriptDirectory $scriptDir -StateDirectory $StateDirectory
     Write-VddLog '===== Disconnect-VirtualDisplay done ====='
     exit 0
 } catch {
@@ -261,6 +264,7 @@ try {
             Write-VddLog "Could not start the triple-Esc listener again: $($_.Exception.Message)" 'WARN'
         }
     }
+    Invoke-VddMods -Phase Disconnect -ScriptDirectory $scriptDir -StateDirectory $StateDirectory
     Write-VddLog '===== Disconnect-VirtualDisplay failed (state kept for a retry) ====='
     exit 1
 }

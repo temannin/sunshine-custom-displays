@@ -1731,4 +1731,56 @@ function Start-VddEscapeListener {
     return $p.Id
 }
 
+# ---------------------------------------------------------------------------
+# Mods (mods.json and the mods folder)
+# ---------------------------------------------------------------------------
+
+# Runs mods\<name>.ps1 for each mod turned on in mods.json. On Disconnect it also runs mods that
+# left a state file, so turning a mod off mid-stream still undoes it. Never throws: a broken mod
+# must not affect the stream or the display restore.
+function Invoke-VddMods {
+    param(
+        [Parameter(Mandatory)][ValidateSet('Connect', 'Disconnect')][string]$Phase,
+        [Parameter(Mandatory)][string]$ScriptDirectory,
+        [Parameter(Mandatory)][string]$StateDirectory
+    )
+    try {
+        $configPath = Join-Path $ScriptDirectory 'mods.json'
+        $modState = Join-Path $StateDirectory 'mods'
+        $settings = @{}
+        $names = @()
+        if (Test-Path -LiteralPath $configPath) {
+            try {
+                $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($prop in $config.PSObject.Properties) {
+                    $settings[$prop.Name] = $prop.Value
+                    if ($prop.Value.enabled -eq $true) { $names += $prop.Name }
+                }
+            } catch {
+                Write-VddLog "Could not read ${configPath}: $($_.Exception.Message)" 'WARN'
+            }
+        }
+        if ($Phase -eq 'Disconnect' -and (Test-Path -LiteralPath $modState)) {
+            foreach ($file in @(Get-ChildItem -LiteralPath $modState -Filter '*.json')) {
+                if ($names -notcontains $file.BaseName) { $names += $file.BaseName }
+            }
+        }
+        foreach ($name in $names) {
+            try {
+                if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*$') { throw 'mod names can only contain letters, digits, - and _' }
+                $path = Join-Path $ScriptDirectory "mods\$name.ps1"
+                if (-not (Test-Path -LiteralPath $path)) { throw "$path not found" }
+                if (-not (Test-Path -LiteralPath $modState)) { New-Item -ItemType Directory -Path $modState -Force | Out-Null }
+                Write-VddLog "Mod ${name}: running ($Phase)"
+                & $path -Phase $Phase -Settings $settings[$name] -StatePath (Join-Path $modState "$name.json") |
+                    ForEach-Object { Write-VddLog "Mod ${name}: $_" }
+            } catch {
+                Write-VddLog "Mod $name failed (continuing without it): $($_.Exception.Message)" 'WARN'
+            }
+        }
+    } catch {
+        Write-VddLog "Could not run mods: $($_.Exception.Message)" 'WARN'
+    }
+}
+
 Export-ModuleMember -Function *-Vdd*

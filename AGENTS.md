@@ -12,6 +12,8 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 | [scripts/Watch-EscapeRecovery.ps1](scripts/Watch-EscapeRecovery.ps1) | Triple-Esc recovery listener. Connect starts it in the background with `-DisablePhysicalDisplays`; it runs undo when Esc is pressed three times on a local keyboard. |
 | [scripts/SunshineVdd.psm1](scripts/SunshineVdd.psm1) | Shared Windows API wrappers, PnP device control, driver XML handling, scaling, logging, and state. |
 | [scripts/scaling.json](scripts/scaling.json) | Default scaling rules. The installer copies the file only if it is missing. |
+| [scripts/mods.json](scripts/mods.json) | Default mod settings, every mod off. The installer copies the file only if it is missing. |
+| [scripts/mods/](scripts/mods) | Optional mods, one script each. |
 
 ## Compatibility
 
@@ -116,6 +118,23 @@ See the [README](README.md) for installation, streaming modes, and recovery step
   `Physical display ...: before ...; after ...` to check individual monitors.
   At startup the module rotates a log larger than 1 MB to `sunshine-vdd.log.1`.
 
+## Mods
+
+- `Invoke-VddMods` runs `mods\<name>.ps1` for each entry in `mods.json` with `"enabled": true`, at
+  the end of connect (after a successful setup) and of undo (even if the restore failed). Keep
+  every mod disabled in the committed `mods.json`.
+- A mod takes `-Phase Connect|Disconnect`, `-Settings` (its `mods.json` entry) and `-StatePath`, a
+  file for what it needs to undo. Undo also runs disabled mods whose state file exists, so a mod
+  must delete that file once undone. `SUNSHINE_*` variables are available. Output goes to the log.
+- Mods run elevated and Sunshine waits for them, so they must be quick. Errors are logged and never
+  fail connect or undo.
+- To add a bundled mod, also list its script in `$scriptFiles` in `install.ps1`. Existing installs
+  keep their `mods.json`, so users add the new entry themselves.
+- `runelite-stretched-mode` sets `runelite.stretchedmodeplugin` in
+  `%USERPROFILE%\.runelite\profiles2\<name>-<id>.properties`. It holds RuneLite's own `.lck` file
+  lock while writing, because RuneLite may be saving on exit during undo.
+- Run `tests/Mods.Tests.ps1` in Windows PowerShell 5.1 to test mods against temporary files.
+
 ## Installer parameters
 
 Use the [installer's script-block form](README.md#quickstart) to pass options to a downloaded
@@ -124,7 +143,7 @@ names, preserves other entries, and backs up an existing config before modifying
 `sunshine.conf.bak-YYYYMMDD-HHMMSS`.
 It restarts Sunshine when the prep-command entry changes and sets **Run as administrator**.
 `-Uninstall` attempts to restore a recorded session, removes the entry, and deletes the installed
-scripts and state. It keeps logs, `scaling.json`, and modes added to `vdd_settings.xml`; the scripts
+scripts and state. It keeps logs, `scaling.json`, `mods.json`, user-added mods, and modes added to `vdd_settings.xml`; the scripts
 save the original as `vdd_settings.xml.sunshine-backup` the first time they modify it.
 Scaling rounds to the nearest step Windows allows for the monitor.
 
@@ -174,8 +193,8 @@ Add parameters after the script path in Sunshine's do or undo command.
 
 ## Manual setup and testing
 
-For manual setup, copy both prep scripts, `Watch-EscapeRecovery.ps1`, the module, and
-`scaling.json` into one directory.
+For manual setup, copy both prep scripts, `Watch-EscapeRecovery.ps1`, the module,
+`scaling.json`, `mods.json`, and the `mods` folder into one directory.
 If you downloaded the files in a browser, run
 `Get-ChildItem C:\ProgramData\SunshineVirtualDisplay | Unblock-File` with the directory you
 used. Add the following commands as the do and undo fields in Sunshine under

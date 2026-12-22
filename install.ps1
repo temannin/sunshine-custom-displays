@@ -8,7 +8,7 @@
 #   1. Relaunches itself elevated if needed (one UAC prompt).
 #   2. Downloads the connect/disconnect scripts (and the triple-Esc recovery listener that
 #      -DisablePhysicalDisplays uses) into %ProgramData%\SunshineVirtualDisplay, plus a
-#      default scaling.json if there isn't one yet (an existing one is never overwritten).
+#      default scaling.json and mods.json if missing (existing ones are never overwritten).
 #   3. Backs up sunshine.conf, then adds or updates only this project's global_prep_cmd entry,
 #      keeping every other prep command as it was.
 #   4. Restarts the Sunshine service so it reads the new configuration.
@@ -44,7 +44,8 @@ function Invoke-SunshineVddInstaller {
     param($Options)
 
     $ErrorActionPreference = 'Stop'
-    $scriptFiles = @('SunshineVdd.psm1', 'Connect-VirtualDisplay.ps1', 'Disconnect-VirtualDisplay.ps1', 'Watch-EscapeRecovery.ps1')
+    $scriptFiles = @('SunshineVdd.psm1', 'Connect-VirtualDisplay.ps1', 'Disconnect-VirtualDisplay.ps1', 'Watch-EscapeRecovery.ps1', 'mods/runelite-stretched-mode.ps1')
+    $settingsFiles = @('scaling.json', 'mods.json')
     $rawBase = "https://raw.githubusercontent.com/$($Options.Repository)/$($Options.Ref)"
 
     function Write-Step([string]$Message) { Write-Host "==> $Message" -ForegroundColor Cyan }
@@ -230,7 +231,7 @@ function Invoke-SunshineVddInstaller {
         }
         $state = Join-Path $Options.InstallDirectory 'state'
         if (Test-Path -LiteralPath $state) { Remove-Item -LiteralPath $state -Recurse -Force }
-        Write-Step "Uninstalled. Logs and scaling.json are kept in $($Options.InstallDirectory)"
+        Write-Step "Uninstalled. Logs, scaling.json, mods.json and your own mods are kept in $($Options.InstallDirectory)"
         Write-Note 'Modes added to vdd_settings.xml are left in place (a .sunshine-backup copy of the original sits next to it).'
         return
     }
@@ -247,7 +248,8 @@ function Invoke-SunshineVddInstaller {
     Write-Step "Downloading scripts from $rawBase to $($Options.InstallDirectory)"
     if (-not (Test-Path -LiteralPath $Options.InstallDirectory)) { New-Item -ItemType Directory -Path $Options.InstallDirectory -Force | Out-Null }
     $staging = Join-Path $Options.InstallDirectory ('.download-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $staging -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $staging 'mods') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $Options.InstallDirectory 'mods') -Force | Out-Null
     try {
         foreach ($f in $scriptFiles) {
             $target = Join-Path $staging $f
@@ -259,15 +261,17 @@ function Invoke-SunshineVddInstaller {
             Unblock-File -LiteralPath (Join-Path $Options.InstallDirectory $f)
             Write-Note "Installed $f"
         }
-        # scaling.json holds the user's scaling rules: install the default once, never overwrite it.
-        $scalingTarget = Join-Path $Options.InstallDirectory 'scaling.json'
-        if (Test-Path -LiteralPath $scalingTarget) {
-            Write-Note 'Kept your existing scaling.json'
-        } else {
-            Invoke-WebRequest -UseBasicParsing -Uri "$rawBase/scripts/scaling.json" -OutFile (Join-Path $staging 'scaling.json')
-            Move-Item -LiteralPath (Join-Path $staging 'scaling.json') -Destination $scalingTarget
-            Unblock-File -LiteralPath $scalingTarget
-            Write-Note 'Installed default scaling.json'
+        # These hold the user's settings: install the defaults once, never overwrite them.
+        foreach ($f in $settingsFiles) {
+            $target = Join-Path $Options.InstallDirectory $f
+            if (Test-Path -LiteralPath $target) {
+                Write-Note "Kept your existing $f"
+            } else {
+                Invoke-WebRequest -UseBasicParsing -Uri "$rawBase/scripts/$f" -OutFile (Join-Path $staging $f)
+                Move-Item -LiteralPath (Join-Path $staging $f) -Destination $target
+                Unblock-File -LiteralPath $target
+                Write-Note "Installed default $f"
+            }
         }
     } finally {
         Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
