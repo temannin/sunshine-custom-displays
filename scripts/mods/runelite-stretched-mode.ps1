@@ -8,7 +8,8 @@
     current setting until it is restarted.
 
     Settings in mods.json:
-      profile            RuneLite profile name. Empty = the active profile.
+      profile            RuneLite profile name. Empty = the active profile. Set it if your character
+                         has its own default profile in RuneLite.
       runeliteDirectory  Empty = %USERPROFILE%\.runelite.
 #>
 param(
@@ -36,6 +37,12 @@ function Get-ProfileFile {
         $match = @($profiles | Where-Object { $_.active -eq $true })
         if ($match.Count -eq 0) { $match = $profiles }
         if ($match.Count -eq 0) { throw 'RuneLite has no profiles yet; start it once first' }
+        # Started from the Jagex Launcher, RuneLite prefers a profile set as the character's default
+        # over the active one. The character isn't known yet, so only point it out.
+        $defaults = @($profiles | Where-Object { $_.id -ne $match[0].id -and @($_.defaultForRsProfiles | Where-Object { $_ }).Count -gt 0 })
+        if ($defaults.Count -gt 0) {
+            Write-VddLog "RuneLite may open a character's default profile instead of '$($match[0].name)': $(@($defaults | ForEach-Object { $_.name }) -join ', '). Set ""profile"" in mods.json to choose one" 'WARN'
+        }
     }
     $file = Join-Path $directory ('{0}-{1}.properties' -f $match[0].name, $match[0].id)
     if (-not (Test-Path -LiteralPath $file)) { throw "RuneLite profile file not found: $file" }
