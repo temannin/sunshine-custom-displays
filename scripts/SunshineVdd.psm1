@@ -1735,7 +1735,7 @@ function Start-VddEscapeListener {
 # Mods (mods.json and the mods folder)
 # ---------------------------------------------------------------------------
 
-# Runs mods\<name>.ps1 for each mod turned on in mods.json. On Disconnect it also runs mods that
+# Runs mods\<name>.ps1 for each mod turned on in mods.json for the launched app. On Disconnect it also runs mods that
 # left a state file, so turning a mod off mid-stream still undoes it. Never throws: a broken mod
 # must not affect the stream or the display restore.
 function Invoke-VddMods {
@@ -1754,7 +1754,14 @@ function Invoke-VddMods {
                 $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
                 foreach ($prop in $config.PSObject.Properties) {
                     $settings[$prop.Name] = $prop.Value
-                    if ($prop.Value.enabled -eq $true) { $names += $prop.Name }
+                    if ($prop.Value.enabled -ne $true) { continue }
+                    # "apps" limits a mod to those Sunshine apps; missing or empty means every app.
+                    $apps = @($prop.Value.apps | Where-Object { $_ })
+                    if ($apps.Count -gt 0 -and $apps -notcontains $env:SUNSHINE_APP_NAME) {
+                        Write-VddLog "Mod $($prop.Name): skipped, app '$($env:SUNSHINE_APP_NAME)' is not in its apps list"
+                        continue
+                    }
+                    $names += $prop.Name
                 }
             } catch {
                 Write-VddLog "Could not read ${configPath}: $($_.Exception.Message)" 'WARN'
