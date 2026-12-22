@@ -68,21 +68,18 @@ do command.
 
 ## Mods
 
-Mods are optional scripts that run when a session starts and ends. All are off by default. Turn one
-on by setting `"enabled": true` in `C:\ProgramData\SunshineVirtualDisplay\mods.json` (kept across
-updates; edit it as administrator). A mod with an `apps` list runs only when you launch one of those
-apps from Moonlight, using the names shown there. Leave the list empty to run it for every app.
+Mods are optional scripts that run when a session starts and ends. All are off by default, and each
+has its own one-line installer in `mods/<name>/` that sets everything up. A mod with an `apps` list
+runs only when you launch one of those apps from Moonlight, using the names shown there. Leave the
+list empty to run it for every app. Settings live in `C:\ProgramData\SunshineVirtualDisplay\mods.json`
+(kept across updates; edit it as administrator).
 
-- **`runelite-stretched-mode`** turns on RuneLite's Stretched Mode plugin for the session, then puts
-  the previous setting back on Quit App. By default it runs only for an app named `RuneLite`.
-  RuneLite reads the setting at startup, so a client that is already open needs a restart. It edits
-  the active RuneLite profile; set `profile` to a name if your character uses a different one.
+- **[`runelite-stretched-mode`](mods/runelite/README.md)** turns on RuneLite's Stretched Mode plugin
+  for the session, then puts the previous setting back on Quit App. It adds the `RuneLite` app to
+  Sunshine for you:
 
-  With a Jagex account, add an app named `RuneLite` in Sunshine that starts the Jagex Launcher with
-  `--launch=osrs_runelite`. Adjust the path if yours is installed elsewhere:
-
-  ```text
-  "C:\Program Files (x86)\Jagex Launcher\JagexLauncher.exe" --launch=osrs_runelite
+  ```powershell
+  irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/mods/runelite/install.ps1 | iex
   ```
 
 Parameters, uninstall details, and internals are in [AGENTS.md](AGENTS.md).

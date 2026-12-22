@@ -44,7 +44,7 @@ function Invoke-SunshineVddInstaller {
     param($Options)
 
     $ErrorActionPreference = 'Stop'
-    $scriptFiles = @('SunshineVdd.psm1', 'Connect-VirtualDisplay.ps1', 'Disconnect-VirtualDisplay.ps1', 'Watch-EscapeRecovery.ps1', 'mods/runelite-stretched-mode.ps1')
+    $scriptFiles = @('SunshineVdd.psm1', 'Connect-VirtualDisplay.ps1', 'Disconnect-VirtualDisplay.ps1', 'Watch-EscapeRecovery.ps1')
     $settingsFiles = @('scaling.json', 'mods.json')
     $rawBase = "https://raw.githubusercontent.com/$($Options.Repository)/$($Options.Ref)"
 
@@ -248,7 +248,7 @@ function Invoke-SunshineVddInstaller {
     Write-Step "Downloading scripts from $rawBase to $($Options.InstallDirectory)"
     if (-not (Test-Path -LiteralPath $Options.InstallDirectory)) { New-Item -ItemType Directory -Path $Options.InstallDirectory -Force | Out-Null }
     $staging = Join-Path $Options.InstallDirectory ('.download-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path (Join-Path $staging 'mods') -Force | Out-Null
+    New-Item -ItemType Directory -Path $staging -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $Options.InstallDirectory 'mods') -Force | Out-Null
     try {
         foreach ($f in $scriptFiles) {
