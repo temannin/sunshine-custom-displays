@@ -521,6 +521,26 @@ namespace SunshineVdd
             BitConverter.GetBytes(MODE_IDX_INVALID).CopyTo(s.Paths, p + 32); // targetInfo.modeInfoIdx
         }
 
+        // Marks a path active without a source or target mode, so SetDisplayConfig picks the modes.
+        public static void ActivatePath(DisplayConfigSnapshot s, int pathIndex)
+        {
+            DeactivatePath(s, pathIndex);
+            int p = pathIndex * PathSize + 68;
+            BitConverter.GetBytes(BitConverter.ToUInt32(s.Paths, p) | DISPLAYCONFIG_PATH_ACTIVE).CopyTo(s.Paths, p);
+        }
+
+        // Whether a path of `layout` already uses the source (adapter + source ID) of path pathIndex in s.
+        public static bool IsSourceUsed(DisplayConfigSnapshot layout, DisplayConfigSnapshot s, int pathIndex)
+        {
+            int p = pathIndex * PathSize;
+            for (int q = 0; q < (int)layout.PathCount * PathSize; q += PathSize)
+            {
+                if (BitConverter.ToInt64(layout.Paths, q) == BitConverter.ToInt64(s.Paths, p) &&
+                    BitConverter.ToUInt32(layout.Paths, q + 8) == BitConverter.ToUInt32(s.Paths, p + 8)) return true;
+            }
+            return false;
+        }
+
         // Reads the desktop position of the source mode referenced by a path.
         public static bool GetSourcePosition(DisplayConfigSnapshot s, int pathIndex, out int x, out int y)
         {
@@ -1114,9 +1134,66 @@ function Get-VddSavedLayoutMatch {
     }
 }
 
+# Device paths of the physical monitors that are connected now but not among $SavedTargets: connected
+# during the stream, or connected but switched off when the layout was saved.
+function Get-VddUnsavedTargets {
+    param([string[]]$SavedTargets = @(), [string]$MonitorIdPattern)
+    return @((Get-VddConnectedTargets).Keys | Where-Object {
+            $SavedTargets -notcontains $_ -and -not ($MonitorIdPattern -and $_ -like "*$MonitorIdPattern*")
+        } | Sort-Object)
+}
+
+# Returns $Layout plus an active path for each monitor in $Targets (device paths). A monitor gets the
+# mode and position Windows remembers for the monitors connected now if that layout has the same
+# primary display ($Primary); otherwise Windows picks them when the layout is applied. $Layout's own
+# paths and modes are not changed. A monitor without a free display source is left out.
+function Add-VddUnsavedTargets {
+    param([Parameter(Mandatory)]$Layout, [Parameter(Mandatory)][string[]]$Targets, [string]$Primary)
+    $connected = Get-VddConnectedTargets
+    $remembered = $null
+    try {
+        $topology = [uint32]0
+        $remembered = [SunshineVdd.Ccd]::QueryDatabase([ref]$topology)
+        if (-not $Primary -or (Get-VddSnapshotPrimaryTarget -Snapshot $remembered) -ne $Primary) { $remembered = $null }
+    } catch {
+        Write-VddLog "Could not read the Windows display database layout: $($_.Exception.Message)" 'WARN'
+    }
+    $all = [SunshineVdd.Ccd]::Query($false)
+    foreach ($target in $Targets) {
+        $from = $null
+        $index = -1
+        foreach ($s in @($remembered, $all)) {
+            if (-not $s) { continue }
+            for ($i = 0; $i -lt $s.PathCount -and $index -lt 0; $i++) {
+                if ($s -eq $remembered -and -not [SunshineVdd.Ccd]::IsPathActive($s, $i)) { continue }
+                if ([SunshineVdd.Ccd]::GetTargetDevicePath($s, $i) -ne $target) { continue }
+                if (-not [SunshineVdd.Ccd]::IsSourceUsed($Layout, $s, $i)) { $from = $s; $index = $i }
+            }
+            if ($index -ge 0) { break }
+        }
+        $name = "$($connected[$target].Name) ($target)"
+        if ($index -lt 0) {
+            Write-VddLog "Monitor not in the saved layout has no free display source; leaving it out: $name" 'WARN'
+            continue
+        }
+        $how = 'with the mode and position Windows remembers'
+        if ($from -eq $all) {
+            [SunshineVdd.Ccd]::ActivatePath($all, $index)
+            $how = 'with the mode and position Windows picks'
+        }
+        Write-VddLog "Monitor is connected but not in the saved layout; adding it ${how}: $name"
+        $path = [SunshineVdd.Ccd]::Remap($from, [int[]]@($index), [long[]]@($connected[$target].Luid), [uint32[]]@($connected[$target].TargetId))
+        $Layout = [SunshineVdd.Ccd]::Combine($Layout, $path)
+    }
+    return $Layout
+}
+
 # Applies the layout saved in $State to the monitors that are connected now (see
 # Get-VddSavedLayoutMatch) and records it in the Windows display database. This is the layout from
-# before the stream, so it is safe to remember. Returns $true when the layout was applied.
+# before the stream, so it is safe to remember. SetDisplayConfig switches off every monitor it is
+# not given, so every other connected physical monitor is added to the layout, including one that was
+# switched off before the stream (see Get-VddUnsavedTargets). If that doesn't work, the saved layout
+# is applied without them. Returns $true when the layout was applied.
 function Restore-VddSavedLayout {
     param(
         [Parameter(Mandatory)]$State,
@@ -1134,8 +1211,30 @@ function Restore-VddSavedLayout {
     $layout = [SunshineVdd.Ccd]::Remap($saved, $match.Indices, $match.Luids, $match.TargetIds)
     $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor
     [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
-    $call = { [SunshineVdd.Ccd]::Apply($layout, $flags) }.GetNewClosure()
-    $r = Invoke-VddSetDisplayConfig -What 'saved layout' -Call $call -AccessWaitSeconds $AccessWaitSeconds
+    $r = -1
+    $unsaved = @(Get-VddUnsavedTargets -SavedTargets $match.Targets -MonitorIdPattern $MonitorIdPattern)
+    if ($unsaved.Count -gt 0) {
+        try {
+            $primary = Get-VddSnapshotPrimaryTarget -Snapshot $layout -Targets $match.Targets
+            $extended = Add-VddUnsavedTargets -Layout $layout -Targets $unsaved -Primary $primary
+            $call = { [SunshineVdd.Ccd]::Apply($extended, $flags) }.GetNewClosure()
+            $r = Invoke-VddSetDisplayConfig -What 'saved layout and other monitors' -Call $call -AccessWaitSeconds $AccessWaitSeconds
+            if ($r -ne 0) {
+                Write-VddLog "SetDisplayConfig(saved layout and other monitors) failed: $(Get-VddWin32ErrorText $r)" 'WARN'
+            } elseif ($primary -and (Get-VddPrimaryTarget) -ne $primary) {
+                Write-VddLog 'Adding the other connected monitors changed the primary display; applying the saved layout without them' 'WARN'
+                $r = -1
+            }
+        } catch {
+            Write-VddLog "Could not add the other connected monitors: $($_.Exception.Message)" 'WARN'
+            $r = -1
+        }
+    }
+    # Without access to the desktop (5) the saved layout alone would fail too, after another wait.
+    if ($r -ne 0 -and $r -ne 5) {
+        $call = { [SunshineVdd.Ccd]::Apply($layout, $flags) }.GetNewClosure()
+        $r = Invoke-VddSetDisplayConfig -What 'saved layout' -Call $call -AccessWaitSeconds $AccessWaitSeconds
+    }
     if ($r -ne 0) {
         Write-VddLog "SetDisplayConfig(saved layout, $($indices.Count) paths) failed: $(Get-VddWin32ErrorText $r)" 'WARN'
         return $false

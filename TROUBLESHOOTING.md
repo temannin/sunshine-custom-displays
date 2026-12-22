@@ -29,6 +29,8 @@ you can reach the host from another device. To recover:
   in **Settings > System > Display**; check the log for offered modes and `vdd_settings.xml`.
 - **A physical monitor stays off in default mode:** while streaming, select it in
   **Settings > System > Display**, choose **Extend these displays**, and **Keep changes** once.
+- **A monitor you keep switched off comes on after a stream:** expected. Restoring turns on every
+  connected physical monitor; switch it off again in **Settings > System > Display**, or unplug it.
 - **Layout not restored:** look for `===== Disconnect-VirtualDisplay start =====` in the log. On
   `ERROR_ACCESS_DENIED`, unlock the host or dismiss UAC, then follow [Recovery](#recovery-if-the-screens-stay-dark).
 

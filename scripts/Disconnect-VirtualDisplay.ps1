@@ -11,7 +11,8 @@
        device was enabled before the stream (pass -KeepDriverEnabled to leave it on).
     3. Applies the display layout saved when the stream started to the physical monitors. Saved
        paths are matched to the connected monitors by device path, because adapter IDs change
-       when the driver restarts or the PC reboots.
+       when the driver restarts or the PC reboots. Every other connected
+       physical monitor is turned on too, including one that was switched off before the stream.
     4. If that fails, asks Windows to apply the layout it remembers for the connected displays.
     5. Checks that no virtual display is left on the desktop, that the saved primary display is
        primary again, and that every monitor the connect script turned off
@@ -227,11 +228,25 @@ try {
             $failures += "the primary display is '$currentPrimary', expected '$savedPrimary'"
         }
     }
+    # Not a failure if one is still off: the saved layout is back, and a retry would not go better.
+    $unsaved = @()
+    if ($savedTargets.Count -gt 0) { $unsaved = @(Get-VddUnsavedTargets -SavedTargets $savedTargets -MonitorIdPattern $MonitorIdPattern) }
+    if ($unsaved.Count -gt 0) {
+        $activeNow = @(Get-VddSnapshotTargets -Snapshot ([SunshineVdd.Ccd]::Query($true)))
+        foreach ($t in $unsaved) {
+            if ($activeNow -contains $t) {
+                Write-VddLog "Monitor that was not in the saved layout is on: $t"
+            } else {
+                Write-VddLog "Monitor that was not in the saved layout is off; turn it on in Settings > System > Display: $t" 'WARN'
+            }
+        }
+    }
     if ($state.PSObject.Properties['DeactivatedTargets'] -and $state.DeactivatedTargets) {
         $connected = Get-VddConnectedTargets
         $activeNow = @(Get-VddSnapshotTargets -Snapshot ([SunshineVdd.Ccd]::Query($true)))
         foreach ($t in @($state.DeactivatedTargets | ForEach-Object { [string]$_ })) {
             if ($MonitorIdPattern -and $t -like "*$MonitorIdPattern*") { continue }
+            if ($unsaved -contains $t) { continue }
             if ($savedTargets.Count -gt 0 -and $savedTargets -notcontains $t) {
                 Write-VddLog "Monitor turned off for the stream is not in the saved layout; not checking it: $t" 'WARN'
             } elseif (-not $connected.ContainsKey($t)) {

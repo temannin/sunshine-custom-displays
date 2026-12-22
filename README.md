@@ -38,6 +38,10 @@ resolution and refresh rate and becomes primary for the stream.
 **End each session with Quit App in Moonlight** so the layout is restored. Closing Moonlight or
 losing the connection leaves the session and virtual display running.
 
+Restoring turns on every physical monitor connected at that moment, so one that was plugged in or
+woke up during the stream isn't left off. The trade-off: a monitor you keep switched off in Windows,
+such as a TV, also comes on after every stream.
+
 ## Choosing the monitor to keep
 
 `-KeepOnePhysicalDisplay` keeps the monitor with the lowest pixel rate. To pick one, pass
