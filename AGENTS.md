@@ -120,7 +120,8 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 
 ## Mods
 
-- `Invoke-VddMods` runs `mods\<name>.ps1` for each entry in `mods.json` with `"enabled": true`, at
+- `Invoke-VddMods` runs `mods\<name>.ps1` for each entry in `mods.json` with `"enabled": true`
+  whose `apps` list is empty or contains `SUNSHINE_APP_NAME` (case is ignored), at
   the end of connect (after a successful setup) and of undo (even if the restore failed). Keep
   every mod disabled in the committed `mods.json`.
 - A mod takes `-Phase Connect|Disconnect`, `-Settings` (its `mods.json` entry) and `-StatePath`, a

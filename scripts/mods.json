@@ -1,6 +1,7 @@
 {
   "runelite-stretched-mode": {
     "enabled": false,
+    "apps": ["RuneLite"],
     "profile": "",
     "runeliteDirectory": ""
   }

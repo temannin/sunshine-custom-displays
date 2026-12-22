@@ -10,6 +10,7 @@ $state = Join-Path $root 'state'
 $runelite = Join-Path $root 'runelite'
 $profileFile = Join-Path $runelite 'profiles2\Main-42.properties'
 $script:failed = 0
+$env:SUNSHINE_APP_NAME = 'RuneLite'
 
 function Assert-Equal($Expected, $Actual, [string]$What) {
     if ($Expected -ceq $Actual) { Write-Host "ok   $What" } else {
@@ -18,8 +19,8 @@ function Assert-Equal($Expected, $Actual, [string]$What) {
     }
 }
 function Set-Mod([bool]$Enabled) {
-    @{ 'runelite-stretched-mode' = @{ enabled = $Enabled; profile = ''; runeliteDirectory = $runelite } } |
-        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $install 'mods.json') -Encoding UTF8
+    @{ 'runelite-stretched-mode' = @{ enabled = $Enabled; apps = @('RuneLite'); profile = ''; runeliteDirectory = $runelite } } |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $install 'mods.json') -Encoding UTF8
 }
 function Invoke-Phase([string]$Phase) { Invoke-VddMods -Phase $Phase -ScriptDirectory $install -StateDirectory $state }
 function Get-Text { return [IO.File]::ReadAllText($profileFile) }
@@ -40,6 +41,10 @@ try {
     Assert-Equal $off (Get-Text) 'the committed mods.json leaves RuneLite alone'
 
     Set-Mod $true
+    $env:SUNSHINE_APP_NAME = 'Desktop'
+    Invoke-Phase Connect
+    Assert-Equal $off (Get-Text) 'launching another app does not run the mod'
+    $env:SUNSHINE_APP_NAME = 'RuneLite'
     Invoke-Phase Connect
     Assert-Equal $on (Get-Text) 'connect turns Stretched Mode on'
     Invoke-Phase Connect
