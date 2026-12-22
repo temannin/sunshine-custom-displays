@@ -27,7 +27,8 @@ function Get-Text { return [IO.File]::ReadAllText($profileFile) }
 
 try {
     New-Item -ItemType Directory -Path $install, (Split-Path -Parent $profileFile) -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $scripts 'mods') -Destination $install -Recurse
+    New-Item -ItemType Directory -Path (Join-Path $install 'mods') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $scripts) 'mods\runelite\runelite-stretched-mode.ps1') -Destination (Join-Path $install 'mods')
     Copy-Item -LiteralPath (Join-Path $scripts 'mods.json') -Destination $install
     [IO.File]::WriteAllText((Join-Path $runelite 'profiles2\profiles.json'),
         '{"profiles":[{"id":-1,"name":"$rsprofile","active":false},{"id":7,"name":"Other","active":false},{"id":42,"name":"Main","active":true}]}')

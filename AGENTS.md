@@ -13,7 +13,7 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 | [scripts/SunshineVdd.psm1](scripts/SunshineVdd.psm1) | Shared Windows API wrappers, PnP device control, driver XML handling, scaling, logging, and state. |
 | [scripts/scaling.json](scripts/scaling.json) | Default scaling rules. The installer copies the file only if it is missing. |
 | [scripts/mods.json](scripts/mods.json) | Default mod settings, every mod off. The installer copies the file only if it is missing. |
-| [scripts/mods/](scripts/mods) | Optional mods, one script each. |
+| [mods/](mods) | Optional mods, one folder each: the mod script, its one-line `install.ps1`, and a README. |
 
 ## Compatibility
 
@@ -129,12 +129,16 @@ See the [README](README.md) for installation, streaming modes, and recovery step
   must delete that file once undone. `SUNSHINE_*` variables are available. Output goes to the log.
 - Mods run elevated and Sunshine waits for them, so they must be quick. Errors are logged and never
   fail connect or undo.
-- To add a bundled mod, also list its script in `$scriptFiles` in `install.ps1`. Existing installs
-  keep their `mods.json`, so users add the new entry themselves.
+- A bundled mod lives in `mods/<name>/` with its own `install.ps1`, which downloads the script into
+  the install directory's `mods` folder and turns the mod on in `mods.json`; the main `install.ps1`
+  doesn't ship mods. Existing installs keep their `mods.json`, so a mod's installer adds the entry
+  when it is missing and changes only that mod's `enabled` flag.
 - `runelite-stretched-mode` sets `runelite.stretchedmodeplugin` in
   `%USERPROFILE%\.runelite\profiles2\<name>-<id>.properties`. It holds RuneLite's own `.lck` file
   lock while writing, because RuneLite may be saving on exit during undo.
 - Run `tests/Mods.Tests.ps1` in Windows PowerShell 5.1 to test mods against temporary files.
+- Run `tests/RuneLiteInstaller.Tests.ps1` in Windows PowerShell 5.1 to test the RuneLite installer's
+  `apps.json` and `mods.json` edits. It loads functions out of `mods/runelite/install.ps1` by name.
 
 ## Installer parameters
 
@@ -144,7 +148,8 @@ names, preserves other entries, and backs up an existing config before modifying
 `sunshine.conf.bak-YYYYMMDD-HHMMSS`.
 It restarts Sunshine when the prep-command entry changes and sets **Run as administrator**.
 `-Uninstall` attempts to restore a recorded session, removes the entry, and deletes the installed
-scripts and state. It keeps logs, `scaling.json`, `mods.json`, user-added mods, and modes added to `vdd_settings.xml`; the scripts
+scripts and state. It keeps logs, `scaling.json`, `mods.json`, installed mods (remove them with their own
+installers), user-added mods, and modes added to `vdd_settings.xml`; the scripts
 save the original as `vdd_settings.xml.sunshine-backup` the first time they modify it.
 Scaling rounds to the nearest step Windows allows for the monitor.
 
