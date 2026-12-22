@@ -11,13 +11,14 @@
        device was enabled before the stream (pass -KeepDriverEnabled to leave it on).
     3. Applies the display layout saved when the stream started to the physical monitors. Saved
        paths are matched to the connected monitors by device path, because adapter IDs change
-       when the driver restarts or the PC reboots. Every other connected
-       physical monitor is turned on too, including one that was switched off before the stream.
+       when the driver restarts or the PC reboots. Every other connected physical
+       monitor is turned on too, including one that was switched off before the stream.
     4. If that fails, asks Windows to apply the layout it remembers for the connected displays,
        and turns on any connected physical monitor that layout leaves off.
     5. Checks that no virtual display is left on the desktop, that the saved primary display is
        primary again, and that every monitor the connect script turned off
        (-DisablePhysicalDisplays, -KeepOnePhysicalDisplay) and that is still connected is back on.
+       A monitor that is not in the saved layout and is still off is only logged, not a failure.
     6. Undoes the mods that ran on connect (see mods.json), whether or not the restore worked.
     Any failure exits with code 1 and keeps the saved state for a retry.
 
