@@ -16,7 +16,8 @@
       6. sets the virtual display's Windows scaling for the client resolution (see scaling.json),
       7. with -DisablePhysicalDisplays, starts the triple-Esc recovery listener
          (Watch-EscapeRecovery.ps1): pressing Esc three times quickly on a keyboard connected to the
-         PC restores the physical displays if the stream fails or the undo command never runs.
+         PC restores the physical displays if the stream fails or the undo command never runs,
+      8. runs the mods turned on in mods.json (none by default).
     None of the stream-time layouts are saved to the Windows display database, so Windows never
     remembers a layout with a physical display turned off.
     If any step fails, the saved layout is restored and the driver is put back the way it was, so the
@@ -436,6 +437,7 @@ try {
             }
         }
     }
+    Invoke-VddMods -Phase Connect -ScriptDirectory $scriptDir -StateDirectory $StateDirectory
     Write-VddLog '===== Connect-VirtualDisplay done ====='
     exit 0
 } catch {
