@@ -74,7 +74,15 @@ updates; edit it as administrator). A mod with an `apps` list runs only when you
 apps from Moonlight, using the names shown there. Leave the list empty to run it for every app.
 
 - **`runelite-stretched-mode`** turns on RuneLite's Stretched Mode plugin for the session, then puts
-  the previous setting back on Quit App. By default it runs only for an app named `RuneLite`. It edits the active RuneLite profile; set `profile` to a
-  name to use another. RuneLite reads the setting at startup, so a client that is already open needs a restart.
+  the previous setting back on Quit App. By default it runs only for an app named `RuneLite`.
+  RuneLite reads the setting at startup, so a client that is already open needs a restart. It edits
+  the active RuneLite profile; set `profile` to a name if your character uses a different one.
+
+  With a Jagex account, add an app named `RuneLite` in Sunshine that starts the Jagex Launcher with
+  `--launch=osrs_runelite`. Adjust the path if yours is installed elsewhere:
+
+  ```text
+  "C:\Program Files (x86)\Jagex Launcher\JagexLauncher.exe" --launch=osrs_runelite
+  ```
 
 Parameters, uninstall details, and internals are in [AGENTS.md](AGENTS.md).
