@@ -13,7 +13,8 @@
        paths are matched to the connected monitors by device path, because adapter IDs change
        when the driver restarts or the PC reboots. Every other connected
        physical monitor is turned on too, including one that was switched off before the stream.
-    4. If that fails, asks Windows to apply the layout it remembers for the connected displays.
+    4. If that fails, asks Windows to apply the layout it remembers for the connected displays,
+       and turns on any connected physical monitor that layout leaves off.
     5. Checks that no virtual display is left on the desktop, that the saved primary display is
        primary again, and that every monitor the connect script turned off
        (-DisablePhysicalDisplays, -KeepOnePhysicalDisplay) and that is still connected is back on.
@@ -127,7 +128,7 @@ try {
         if ($DisableDriver) {
             $device = Get-VddDevice -HardwareIds $DeviceHardwareId -FriendlyNames $DeviceFriendlyName
             $problem = Remove-VirtualDisplay -InstanceId $device.InstanceId
-            $applied = Restore-VddDisplayDatabase -AccessWaitSeconds $DesktopAccessWaitSeconds
+            $applied = Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -AccessWaitSeconds $DesktopAccessWaitSeconds
             Write-VddDisplayList 'Displays after restore:'
             if ($problem) { throw "Could not remove the virtual display: $problem" }
             if (-not $applied) { throw "Could not apply Windows' remembered display layout" }
@@ -191,7 +192,7 @@ try {
         Write-VddLog 'Step 4: not needed'
     } else {
         Write-VddLog 'Step 4: applying the Windows display database layout instead'
-        $databaseApplied = Restore-VddDisplayDatabase -AccessWaitSeconds $DesktopAccessWaitSeconds
+        $databaseApplied = Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -AccessWaitSeconds $DesktopAccessWaitSeconds
     }
 
     # Last resort if the driver could not be disabled: take the virtual display off the desktop.
