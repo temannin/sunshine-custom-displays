@@ -13,7 +13,8 @@
 #      keeping every other prep command as it was.
 #   4. Restarts the Sunshine service so it reads the new configuration.
 # Without a choice option, at an interactive console, it asks what to stream and what the other
-# monitors do, and offers to uninstall an existing setup.
+# monitors do, and offers to uninstall an existing setup. It also lists the mods in this repository's
+# mods/catalog.json, and adds or removes them with each mod's own install.ps1.
 # With -StreamDisplay, sessions use a physical display such as an HDMI dummy plug instead of a
 # virtual one, and the installer turns that display off until a stream starts. -ListDisplays shows the
 # values it accepts. Uninstalling, or choosing the virtual display again, turns the display on again.
@@ -325,9 +326,16 @@ function Invoke-SunshineVddInstaller {
     # Puts the answers into $Options, as if they had been given as parameters. Returns $false when the
     # user declines the summary.
     function Read-Choices($Installed) {
-        if ($Installed -and (Read-Choice 'This is already set up. What do you want to do?' @('Change settings or update', 'Uninstall')) -eq 1) {
-            $Options.Uninstall = $true
-            return ((Read-Choice 'Uninstall and remove the prep command from Sunshine?' @('Yes', 'No, change nothing')) -eq 0)
+        if ($Installed) {
+            $task = Read-Choice 'This is already set up. What do you want to do?' @('Change settings or update', 'Uninstall', 'Add or remove mods')
+            if ($task -eq 1) {
+                $Options.Uninstall = $true
+                return ((Read-Choice 'Uninstall and remove the prep command from Sunshine?' @('Yes', 'No, change nothing')) -eq 0)
+            }
+            if ($task -eq 2) {
+                $Options.ModsOnly = $true
+                return $true
+            }
         }
         $current = $Installed
         if (-not $current) { $current = @{ DisablePhysicalDisplays = $false; KeepOnePhysicalDisplay = $false; PhysicalDisplayToKeep = ''; StreamDisplay = '' } }
@@ -423,6 +431,113 @@ function Invoke-SunshineVddInstaller {
         return ((Read-Choice 'Apply these settings? Sunshine restarts if they changed.' @('Yes', 'No, change nothing')) -eq 0)
     }
 
+    # Returns the text of a file in the repository and ref this installer downloads from.
+    function Get-RepositoryText([string]$Path) {
+        $response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri "$rawBase/$Path"
+        $text = "$($response.Content)".TrimStart([char]0xFEFF)
+        if (-not $text.Trim()) { throw "Downloaded $Path is empty" }
+        return $text
+    }
+
+    # The mods in mods/catalog.json. Entries that can't be used are reported and left out.
+    function Get-ModCatalog {
+        $text = Get-RepositoryText 'mods/catalog.json'
+        try { $catalog = ConvertFrom-Json -InputObject $text } catch { throw 'mods/catalog.json is not valid JSON' }
+        if ($catalog -isnot [System.Management.Automation.PSCustomObject] -or $catalog.mods -isnot [array]) {
+            throw 'mods/catalog.json has no list of mods'
+        }
+        $seen = @()
+        foreach ($mod in $catalog.mods) {
+            # Both names become part of a path, so they can't lead out of the mods folder.
+            $valid = $null -ne $mod
+            foreach ($name in @('name', 'folder')) { if ("$($mod.$name)" -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*\z') { $valid = $false } }
+            foreach ($name in @('title', 'description')) { if ($mod.$name -isnot [string] -or -not $mod.$name.Trim()) { $valid = $false } }
+            if (-not $valid -or $seen -contains $mod.name) {
+                Write-Problem "Skipped an invalid or repeated entry in mods/catalog.json: '$($mod.name)'"
+                continue
+            }
+            $seen += $mod.name
+            $mod
+        }
+    }
+
+    # Whether a mod is 'on', 'off' (its script is there but mods.json doesn't enable it) or 'not installed'.
+    function Get-ModState([string]$Name) {
+        $path = Join-Path $Options.InstallDirectory 'mods.json'
+        $config = $null
+        if (Test-Path -LiteralPath $path) {
+            $text = [IO.File]::ReadAllText($path)
+            try { if ($text.Trim()) { $config = ConvertFrom-Json -InputObject $text } } catch {
+                throw "$path is not valid JSON; fix it by hand first"
+            }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $Options.InstallDirectory "mods\$Name.ps1"))) { return 'not installed' }
+        if ($config.$Name.enabled -eq $true) { return 'on' }
+        return 'off'
+    }
+
+    # Runs a mod's own install.ps1 as a script block, like its one-line command does.
+    function Invoke-ModInstaller($Mod, [bool]$Remove) {
+        $parameters = @{
+            Uninstall          = $Remove
+            InstallDirectory   = $Options.InstallDirectory
+            SunshineConfigPath = $confPath
+            ServiceName        = $Options.ServiceName
+            NoServiceRestart   = $Options.NoServiceRestart
+            Ref                = $Options.Ref
+            Repository         = $Options.Repository
+        }
+        $expected = 'on'
+        if ($Remove) { $expected = 'not installed' }
+        try {
+            $modInstaller = [scriptblock]::Create((Get-RepositoryText "mods/$($Mod.folder)/install.ps1"))
+            & $modInstaller @parameters | Out-Host
+        } catch {
+            Write-Problem "The installer of $($Mod.title) failed: $($_.Exception.Message)"
+        }
+        # A mod's installer only prints its errors, so check what it did.
+        $state = Get-ModState $Mod.name
+        if ($state -ne $expected) { Write-Problem "$($Mod.title) should be $expected now, but is $state. See the messages above" }
+    }
+
+    # Lists the mods and adds or removes the ones the user picks. A problem here never affects the
+    # rest of the setup.
+    function Read-Mods {
+        try {
+            $mods = @(Get-ModCatalog)
+            if ($mods.Count -eq 0) {
+                Write-Note 'There are no mods to add'
+                return
+            }
+            while ($true) {
+                $states = @($mods | ForEach-Object { Get-ModState $_.name })
+                $labels = @()
+                for ($i = 0; $i -lt $mods.Count; $i++) { $labels += "$($mods[$i].title) [$($states[$i])]: $($mods[$i].description)" }
+                Write-Host ''
+                Write-Host 'Mods are optional scripts that run when a stream starts and ends.'
+                $picked = Read-Choice 'Which mod do you want to add or remove?' ($labels + 'None, finish') $mods.Count
+                if ($picked -eq $mods.Count) { return }
+
+                $mod = $mods[$picked]
+                $actions = @('Add it')
+                if ($states[$picked] -eq 'on') { $actions = @('Remove it') }
+                if ($states[$picked] -eq 'off') { $actions = @('Turn it on', 'Remove it') }
+                $actions += 'Go back'
+                $default = 0
+                Write-Host ''
+                Write-Host "About this mod: https://github.com/$($Options.Repository)/blob/$($Options.Ref)/mods/$($mod.folder)/README.md"
+                if (Test-Path -LiteralPath (Join-Path $Options.InstallDirectory "state\mods\$($mod.name).json")) {
+                    Write-Problem 'A stream is still using this mod. Quit App in Moonlight first, or what the mod changed may not be put back'
+                    $default = $actions.Count - 1
+                }
+                $action = $actions[(Read-Choice "$($mod.title): what do you want to do? Sunshine may restart, which ends a running stream." $actions $default)]
+                if ($action -ne 'Go back') { Invoke-ModInstaller $mod ($action -eq 'Remove it') }
+            }
+        } catch {
+            Write-Problem "Mods cannot be added or removed now: $($_.Exception.Message)"
+        }
+    }
+
     # Turns a display that is no longer the stream display on again.
     function Enable-FormerStreamDisplay([string]$Name) {
         Write-Step "Turning '$Name' on again, now that it is not the stream display"
@@ -500,6 +615,10 @@ function Invoke-SunshineVddInstaller {
     $ask = -not ($Options.Uninstall -or $Options.DisablePhysicalDisplays -or $Options.KeepOnePhysicalDisplay -or $Options.StreamDisplay) -and (Test-CanAsk)
     if ($ask -and -not (Read-Choices $installed)) {
         Write-Step 'Nothing was changed'
+        return
+    }
+    if ($Options.ModsOnly) {
+        Read-Mods
         return
     }
 
@@ -592,6 +711,7 @@ function Invoke-SunshineVddInstaller {
         Write-Step "Done. Connect from any Moonlight client; the stream uses a virtual display in the client's own resolution and refresh rate."
     }
     Write-Note "Log file: $(Join-Path $Options.InstallDirectory 'logs\sunshine-vdd.log')"
+    if ($ask) { Read-Mods }
 }
 
 # Only a real install.ps1 file can be relaunched by path; under `irm | iex` or a script block

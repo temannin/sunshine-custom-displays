@@ -1,0 +1,10 @@
+{
+  "mods": [
+    {
+      "name": "runelite-stretched-mode",
+      "folder": "runelite",
+      "title": "RuneLite Stretched Mode",
+      "description": "Makes Old School RuneScape fill the stream, and adds a RuneLite app to Sunshine"
+    }
+  ]
+}

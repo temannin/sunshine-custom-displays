@@ -1,4 +1,4 @@
-# Tests install.ps1's questions and -StreamDisplay handling: runs the real installer as a script block, as the README
+# Tests install.ps1's questions, mods section and -StreamDisplay handling: runs the real installer as a script block, as the README
 # does, with its downloads, service calls and child PowerShell processes replaced by stand-ins.
 # Changes no Sunshine or display settings and needs no administrator rights:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Installer.Tests.ps1
@@ -22,9 +22,19 @@ function Assert-Equal($Expected, $Actual, [string]$What) {
 # Stand-ins. $global:calls records what the installer did, in order.
 $global:calls = @()
 $global:failCall = ''
+# $global:remote replaces files of the repository by their path; a $null one can't be downloaded.
+$global:remote = @{}
+$global:downloads = @()
 function global:Invoke-WebRequest {
-    param([switch]$UseBasicParsing, $Uri, $OutFile)
-    Copy-Item -LiteralPath (Join-Path (Join-Path $repo 'scripts') ($Uri -split '/')[-1]) -Destination $OutFile
+    param([switch]$UseBasicParsing, $TimeoutSec, $Uri, $OutFile)
+    $global:downloads += $Uri
+    $path = $Uri -replace '^https://raw\.githubusercontent\.com/[^/]+/[^/]+/[^/]+/', ''
+    if ($global:remote.ContainsKey($path)) {
+        if ($null -eq $global:remote[$path]) { throw "The remote name could not be resolved ($path)" }
+        return [pscustomobject]@{ Content = $global:remote[$path] }
+    }
+    $file = Join-Path $repo $path
+    if ($OutFile) { Copy-Item -LiteralPath $file -Destination $OutFile } else { [pscustomobject]@{ Content = [IO.File]::ReadAllText($file) } }
 }
 function global:Get-PnpDevice { [CmdletBinding()] param($Class) $global:calls += 'look for the driver' }
 function global:Get-Service { [CmdletBinding()] param($Name) [pscustomobject]@{ Status = 'Running' } }
@@ -187,7 +197,8 @@ try {
     Assert-Equal $false (Test-Path -LiteralPath $install) 'and installs nothing'
 
     Assert-Equal "$list; look for the driver; restart Sunshine" (Ask) 'Enter all the way installs the virtual display'
-    Assert-Equal 3 $global:asked 'after asking what to stream, about the other monitors and to confirm'
+    Assert-Equal 4 $global:asked 'after asking what to stream, about the other monitors, to confirm and about mods'
+    Assert-Equal $false (Test-Path -LiteralPath (Join-Path $install 'mods\runelite-stretched-mode.ps1')) 'and adds no mod'
     Assert-Equal '' (Get-Extra (Get-Entry).do) 'with all monitors on'
     Assert-Equal $true ($script:output -like '*Virtual Display Driver was not found*') 'and warns that the driver is missing'
 
@@ -243,6 +254,95 @@ try {
     Assert-Equal $null $global:relaunched 'needs no elevation'
     Assert-Equal $false (Test-Path -LiteralPath $install) 'installs nothing'
     Assert-Equal $before ([IO.File]::ReadAllText($conf)) 'and leaves sunshine.conf alone'
+
+    # --- Mods. This runs the real RuneLite installer, with only its administrator check replaced.
+    $modInstaller = 'mods/runelite/install.ps1'
+    $modText = [IO.File]::ReadAllText((Join-Path $repo $modInstaller))
+    if (-not $modText.Contains($admin)) { throw "Could not find the administrator check in $modInstaller" }
+    $modText = $modText.Replace('$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())', '').Replace($admin, 'return $true')
+    $global:remote[$modInstaller] = $modText
+    $modFile = Join-Path $install 'mods\runelite-stretched-mode.ps1'
+    $modsJson = Join-Path $install 'mods.json'
+    $appsJson = Join-Path $root 'apps.json'
+    $ownMod = Join-Path $install 'mods\my-mod.ps1'
+    function Get-Mods { return (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($modsJson))) }
+    function Get-AppNames { return (@((ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($appsJson))).apps | ForEach-Object { $_.name }) -join ',') }
+    [IO.File]::WriteAllText($appsJson, '{"apps":[{"name":"Desktop"}]}')
+    [IO.File]::WriteAllText($conf, "sunshine_name = Host`n")
+
+    Assert-Equal "$list; look for the driver; restart Sunshine; restart Sunshine" (Ask '', '', '', '1', '1') 'a mod can be added right after the setup'
+    Assert-Equal $true ($script:output -like '*1. RuneLite Stretched Mode `[not installed`]: ?*1. RuneLite Stretched Mode `[on`]: ?*') 'the list shows each mod with its state, and again after the change'
+    Assert-Equal $true (Test-Path -LiteralPath $modFile) 'its script is installed'
+    Assert-Equal $true (Get-Mods).'runelite-stretched-mode'.enabled 'it is on in mods.json'
+    Assert-Equal 'Desktop,RuneLite' (Get-AppNames) 'and its app is in the apps.json beside the given sunshine.conf'
+
+    [IO.File]::WriteAllText($modsJson, '{"runelite-stretched-mode":{"enabled":true,"apps":["RuneLite","Other"],"profile":"Main","runeliteDirectory":""},"my-mod":{"enabled":true,"apps":[],"x":1}}')
+    [IO.File]::WriteAllText($ownMod, '# mine')
+    $before = [IO.File]::ReadAllText($conf)
+    Assert-Equal 'restart Sunshine' (Ask '3', '1', '1') 'a mod can be removed from an existing install without the display questions'
+    Assert-Equal $before ([IO.File]::ReadAllText($conf)) 'which leaves sunshine.conf alone'
+    Assert-Equal $false (Test-Path -LiteralPath $modFile) 'the script is gone'
+    Assert-Equal 'Desktop' (Get-AppNames) 'and so is its app'
+    Assert-Equal $false (Get-Mods).'runelite-stretched-mode'.enabled 'it is off in mods.json'
+    Assert-Equal 'Main' (Get-Mods).'runelite-stretched-mode'.profile 'which keeps its settings'
+    Assert-Equal $true ((Get-Mods).'my-mod'.enabled -and (Test-Path -LiteralPath $ownMod)) 'a mod the user added is kept'
+
+    Assert-Equal '' (Ask '3', '1', '2') 'going back changes nothing'
+    Assert-Equal $false (Test-Path -LiteralPath $modFile) 'and adds nothing'
+
+    [IO.File]::WriteAllText($modFile, '# old')
+    [void](Ask '3', '1', '1')
+    Assert-Equal $true ($script:output -like '*`[off`]*1. Turn it on*2. Remove it*`[on`]*') 'a mod that is off can be turned on or removed'
+    Assert-Equal $true (Get-Mods).'runelite-stretched-mode'.enabled 'turning it on works'
+
+    $modState = Join-Path $install 'state\mods\runelite-stretched-mode.json'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $modState) -Force | Out-Null
+    [IO.File]::WriteAllText($modState, '{}')
+    [void](Ask '3', '1')
+    Assert-Equal $true ($script:output -like '*WARNING: A stream is still using this mod*') 'a mod in use is reported'
+    Assert-Equal $true (Test-Path -LiteralPath $modFile) 'and Enter does not remove it'
+    Remove-Item -LiteralPath $modState
+
+    $global:downloads = @()
+    [void](Ask '3', '1', '1' @{ Repository = 'someone/fork'; Ref = 'v2' })
+    [void](Ask '3', '1', '1' @{ Repository = 'someone/fork'; Ref = 'v2' })
+    Assert-Equal 'mods/catalog.json,mods/runelite/install.ps1,mods/catalog.json,mods/runelite/install.ps1,mods/runelite/runelite-stretched-mode.ps1' `
+        (($global:downloads | ForEach-Object { $_ -replace '^https://raw\.githubusercontent\.com/someone/fork/v2/', '' }) -join ',') `
+        'the list, the installers and the mods all come from the repository and ref of the installer'
+
+    $global:remote[$modInstaller] = 'param([switch]$Uninstall, $InstallDirectory, $SunshineConfigPath, $ServiceName, [switch]$NoServiceRestart, $Ref, $Repository) Write-Host "ERROR: no luck"'
+    [void](Ask '3', '1', '1')
+    Assert-Equal $true ($script:output -like '*ERROR: no luck*WARNING: RuneLite Stretched Mode should be not installed now, but is on*') 'an installer that failed is reported'
+    $global:remote[$modInstaller] = '<html>Not a script'
+    [void](Ask '3', '1', '1')
+    Assert-Equal $true ($script:output -like '*WARNING: The installer of RuneLite Stretched Mode failed*Which mod*') 'and so is one that cannot run, before the list is shown again'
+
+    $good = '{"name":"new-mod","folder":"new","title":"New mod","description":"Does things"}'
+    $global:remote['mods/catalog.json'] = "{`"mods`":[$good,$good,null,7,{`"name`":`"x`"},$($good.Replace('"new"', '"../../other/repo/main/new"')),$($good.Replace('new-mod', '..\\evil'))]}"
+    $global:remote['mods/new/install.ps1'] = 'param([switch]$Uninstall, $InstallDirectory, $SunshineConfigPath, $ServiceName, [switch]$NoServiceRestart, $Ref, $Repository) $global:calls += "new mod: $Uninstall"'
+    Assert-Equal 'new mod: False' (Ask '3', '1', '1') 'a mod added to the catalog can be added without changing the installer'
+    Assert-Equal 6 ([regex]::Matches($script:output, 'Skipped an invalid or repeated entry').Count) 'invalid entries are skipped'
+    Assert-Equal $true ($script:output -like '*1. New mod*2. None, finish*') 'and not listed'
+
+    [IO.File]::WriteAllText($modsJson, '{ broken')
+    Assert-Equal '' (Ask '3', '1', '1') 'a mods.json that cannot be read stops the mods section'
+    Assert-Equal $true ($script:output -like '*WARNING: Mods cannot be added or removed now: *mods.json is not valid JSON*') 'and is reported'
+    Assert-Equal '{ broken' ([IO.File]::ReadAllText($modsJson)) 'and left as it was'
+    Remove-Item -LiteralPath $modsJson
+
+    foreach ($bad in @($null, '', '<html>Sign in</html>', '[]', '{}', '{"mods":"x"}', '7')) {
+        $global:remote['mods/catalog.json'] = $bad
+        [IO.File]::WriteAllText($conf, "sunshine_name = Host`n")
+        Assert-Equal "$list; look for the driver; restart Sunshine" (Ask) "the setup works with the catalog '$bad'"
+        Assert-Equal $true ($script:output -like '*Done. Connect from*WARNING: Mods cannot be added or removed now*' -and $script:output -notlike '*ERROR*') 'and says that mods are unavailable'
+    }
+    $global:remote['mods/catalog.json'] = '{"mods":[]}'
+    [void](Ask '3')
+    Assert-Equal $true ($script:output -like '*There are no mods to add*') 'an empty catalog is no problem'
+    $global:remote = @{}
+    $global:downloads = @()
+    [void](Install)
+    Assert-Equal 0 @($global:downloads | Where-Object { $_ -like '*/mods/*' }).Count 'an unattended install does not look for mods'
 
     $hostExe = (Get-Process -Id $PID).Path
     $result = $null | & $hostExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath -Unattended
