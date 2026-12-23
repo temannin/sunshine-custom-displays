@@ -1,13 +1,14 @@
 // Unit tests for the triple-Esc counting logic in scripts/Watch-EscapeRecovery.ps1.
-// Run tests/run-escwatch-tests.sh. It compiles the script's inline C# together with this file
-// as C# 5 and needs no Windows: the tests feed key events and device chains in directly.
+// Run tests/EscWatch.Tests.ps1. It compiles the script's inline C# together with this file, so
+// keep this file C# 5 as well. It needs no Windows: the tests feed key events and device chains
+// in directly.
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using SunshineVdd;
 
-static class EscWatchTests
+public static class EscWatchTests
 {
     const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
     const ushort Break = 0x01, E0 = 0x02;
@@ -102,7 +103,8 @@ static class EscWatchTests
 
     static string Log() { return string.Join("\n", EscWatch.TakeLog()); }
 
-    static void Main()
+    // Returns the number of failed checks.
+    public static int Run()
     {
         // ---- Device classification ----
         EscKeyboard k = Keyboard(HoltekNkro);
@@ -312,7 +314,7 @@ static class EscWatchTests
         Check(Count(Log(), "key event ") == 2, "debug: Esc events are still logged after the limit");
 
         Console.WriteLine(string.Format("{0} passed, {1} failed", passes, failures));
-        Environment.Exit(failures == 0 ? 0 : 1);
+        return failures;
     }
 
     static bool TakeTriggerIsNull() { return EscWatch.TakeTrigger() == null; }
