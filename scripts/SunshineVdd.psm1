@@ -1743,13 +1743,14 @@ function Get-VddOwnDisplay {
 }
 
 # Orders the modes a display offers ("WxH@Hz" strings, as Gdi.GetModes returns them) from the closest
-# to the client's mode to the least close, one entry per resolution.
+# to the client's mode to the least close: every refresh rate of a resolution before the next resolution.
 # Resolution: the client's own if offered. Otherwise by the detail that reaches the client once
 # Sunshine has scaled the picture to fit its screen, weighted by the share of that screen the picture
 # fills, less a third of the pixels that scaling throws away. That prefers 2560x1440 to 3840x2160 for
 # a 3440x1440 client, for example.
-# Refresh rate: the client's own if offered, else the lowest one above it, so the stream keeps its
-# frame rate, else the highest. 1 Hz below counts as equal (Windows lists 59.94 Hz as 59).
+# Refresh rates: the client's own first, then those above it from the lowest up, so the stream keeps its
+# frame rate, then those below it from the highest down. 1 Hz below counts as equal (Windows lists
+# 59.94 Hz as 59).
 function Get-VddClosestModes {
     param([string[]]$Modes = @(), [Parameter(Mandatory)][int]$Width, [Parameter(Mandatory)][int]$Height, [Parameter(Mandatory)][int]$RefreshRate)
     $sizes = @{}
@@ -1766,19 +1767,23 @@ function Get-VddClosestModes {
         $filled = $area * $scale * $scale / ([double]$Width * $Height)
         $detail = $area * [math]::Pow([math]::Min(1.0, $scale), 2)
         $rates = @($size.Rates | Sort-Object)
-        $rate = @($rates | Where-Object { $_ -eq $RefreshRate }) + @($rates | Where-Object { $_ -ge $RefreshRate - 1 }) + $rates[-1]
+        $ordered = @(@($rates | Where-Object { $_ -eq $RefreshRate }) + @($rates | Where-Object { $_ -ge $RefreshRate - 1 }) +
+            @($rates | Sort-Object -Descending) | Select-Object -Unique)
         [pscustomobject]@{
             Width       = $size.Width
             Height      = $size.Height
-            RefreshRate = $rate[0]
+            Rates       = $ordered
             Exact       = ($size.Width -eq $Width -and $size.Height -eq $Height)
             # Rounded, so that equal scores compare as equal.
             Score       = [math]::Round(($detail * $filled - ($area - $detail) / 3) / 1000)
             Filled      = [math]::Round($filled, 3)
         }
     }
-    return @($list | Sort-Object -Property @{ Expression = 'Exact'; Descending = $true }, @{ Expression = 'Score'; Descending = $true },
+    $sorted = @($list | Sort-Object -Property @{ Expression = 'Exact'; Descending = $true }, @{ Expression = 'Score'; Descending = $true },
         @{ Expression = 'Filled'; Descending = $true }, @{ Expression = 'Width'; Descending = $true })
+    return @(foreach ($size in $sorted) {
+            foreach ($rate in $size.Rates) { [pscustomobject]@{ Width = $size.Width; Height = $size.Height; RefreshRate = $rate } }
+        })
 }
 
 # Sets the stream display to the client's mode, or to the closest one it offers and accepts. Never

@@ -34,11 +34,11 @@ you can reach the host from another device. To recover:
 - **A monitor you keep switched off comes on after a stream:** expected. Restoring turns on every
   connected physical monitor; switch it off again in **Settings > System > Display**, or unplug it.
 - **Dummy plug not found:** the log lists the connected monitors after
-  `No connected monitor matches -StreamDisplay`. Rerun the installer with one of those IDs or names.
+  `No connected monitor matches -StreamDisplay`. Rerun the installer and pick the plug from its list.
 - **Dummy plug has the wrong mode:** look for `Modes \\.\DISPLAY` in the log. It lists every mode the plug
   offers, followed by the one that was set.
-- **Dummy plug on without a stream:** quit the running app. If it stays on, rerun the installer with
-  `-StreamDisplay`.
+- **Dummy plug on without a stream:** quit the running app. If it stays on, rerun the installer and keep
+  the plug as the display to stream.
 - **Layout not restored:** look for `===== Disconnect-VirtualDisplay start =====` in the log. On
   `ERROR_ACCESS_DENIED`, unlock the host or dismiss UAC, then follow [Recovery](#recovery-if-the-screens-stay-dark).
 
@@ -47,14 +47,14 @@ you can reach the host from another device. To recover:
 `-StreamDisplay` has only been tested against simulated displays. Try these on the host, with
 **Settings > System > Display** open:
 
-1. After installing, the dummy plug is off, and it is still off after a restart.
+1. After installing with the plug picked as the display to stream, the dummy plug is off, and it is still off after a restart.
 2. Start **Desktop** from Moonlight. The plug is on and primary, the stream shows it, and the resolution
    and scale fit the client. Your monitors are as your chosen mode says.
 3. Quit App. The plug is off and your monitors are back in their places, with the right one primary.
 4. Repeat with a client whose resolution the plug doesn't offer, such as an ultrawide.
-5. With `-DisablePhysicalDisplays`, press Esc three times at the host. Your monitors come back and the plug
+5. With all other monitors set to turn off, press Esc three times at the host. Your monitors come back and the plug
    goes off.
 6. Turn your monitor's power off and on again without a stream. The plug is off afterwards.
-7. Rerun the installer without `-StreamDisplay`. The plug is on again.
+7. Rerun the installer and pick the virtual display. The plug is on again.
 
 If a step fails, attach the [log](#common-problems) to an issue.

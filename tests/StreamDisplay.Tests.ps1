@@ -123,7 +123,8 @@ try {
 
     # --- After installing
     Reset-Pc $acerOn, $dummyOn $acer, $dummy
-    Assert-Equal 0 (Set-Stream @{ List = $true }) 'the monitors can be listed'
+    $listed = ConvertFrom-Json -InputObject (& (Join-Path $install 'Set-StreamDisplay.ps1') -List -LogPath $log)
+    Assert-Equal 'ACR06C1 XV272U; IDVED11 AOC28E850.HDR' (@($listed | ForEach-Object { "$($_.MonitorId) $($_.Name)" }) -join '; ') 'the monitors can be listed'
     foreach ($name in 'IDVED11', 'idved11', 'AOC28E850.HDR', 'AOC*', $sim::DevicePaths[$dummy]) {
         Assert-Equal 0 (Set-Stream @{ Find = $true; Name = $name }) "the dummy plug is found by '$name'"
     }
@@ -171,6 +172,12 @@ try {
     $sim::RejectedModes.Add('2560x1440@60')
     Assert-Equal 0 (Connect 2560 1440 60) 'a rejected mode does not fail the session'
     Assert-Equal "$dummy 2560x1600 (0,0); $acer 2560x1440 (-2560,0)" (Get-Now) 'the next closest is used'
+    [void](Disconnect)
+    $sim::RejectedModes.Clear()
+    $sim::RejectedModes.Add('1920x1080@120')
+    Assert-Equal 0 (Connect 1920 1080 120) 'a rejected refresh rate does not fail the session either'
+    Assert-Equal "$dummy 1920x1080 (0,0); $acer 2560x1440 (-2560,0)" (Get-Now) 'the resolution is kept'
+    Assert-Equal $true (Test-Log 'set it to the closest mode it has: 1920x1080@100') 'at the next best rate'
     [void](Disconnect)
     $dummyModes | ForEach-Object { $sim::RejectedModes.Add($_) }
     Assert-Equal 0 (Connect 2560 1440 60) 'nor does a display that rejects every mode'

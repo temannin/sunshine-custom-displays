@@ -3,7 +3,7 @@
     Lists the connected monitors, or turns the one used for -StreamDisplay off or on.
 
 .DESCRIPTION
-    install.ps1 runs this to check the -StreamDisplay value (-Find), to turn that display off until a
+    install.ps1 runs this to list the monitors it asks about (-List), to check the -StreamDisplay value (-Find), to turn that display off until a
     stream starts (-Off), and to turn it on again when the option is no longer used (-On). Windows
     remembers the result of -Off and -On. During a stream, Connect-VirtualDisplay.ps1 and
     Disconnect-VirtualDisplay.ps1 switch the display themselves.
@@ -11,12 +11,12 @@
     Run it at the PC: Remote Desktop has its own displays. Exits with code 1 on failure.
 
 .EXAMPLE
-    # Which value to pass to -StreamDisplay:
+    # The connected monitors, as JSON:
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File Set-StreamDisplay.ps1 -List
 #>
 [CmdletBinding(DefaultParameterSetName = 'List')]
 param(
-    # Show the monitor ID, name and state of every connected monitor. The default.
+    # Write the device path, monitor ID, name and state of every connected monitor as JSON. The default.
     [Parameter(ParameterSetName = 'List')][switch]$List,
     # Check that -Name matches exactly one connected monitor.
     [Parameter(ParameterSetName = 'Find', Mandatory)][switch]$Find,
@@ -44,15 +44,7 @@ try {
     $monitors = @(Get-VddMonitorList -MonitorIdPattern $MonitorIdPattern)
     if (-not $Name) {
         if ($monitors.Count -eq 0) { throw 'No monitors found. Run this at the PC, not through Remote Desktop' }
-        Write-Host 'Connected monitors. Pass a monitor ID or name to -StreamDisplay:'
-        Write-Host ''
-        Write-Host ('  {0,-12} {1,-20} {2}' -f 'Monitor ID', 'Name', 'State')
-        foreach ($m in $monitors) {
-            Write-Host ('  {0,-12} {1,-20} {2}' -f $m.MonitorId, $m.Name, $m.State)
-            if (@($monitors | Where-Object { $_.MonitorId -eq $m.MonitorId }).Count -gt 1) {
-                Write-Host "      not the only one with this ID; use its device path: $($m.Target)"
-            }
-        }
+        ConvertTo-Json -InputObject $monitors -Compress
         exit 0
     }
 

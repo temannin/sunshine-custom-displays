@@ -15,21 +15,15 @@ An HDMI dummy plug can [take the place of the virtual monitor](#streaming-to-a-d
 
 ## Quickstart
 
-Run one command in PowerShell on the host. Rerun with a different option to switch modes or update.
+Run one command in PowerShell at the host:
 
 ```powershell
-# Default: keep all physical monitors on
 irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1 | iex
-
-# Keep one physical monitor on, turn the rest off
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -KeepOnePhysicalDisplay
-
-# Turn every physical monitor off (see "If something goes wrong" below); press Esc 3x at the host to get them back
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -DisablePhysicalDisplays
-
-# Uninstall (quit the running app first)
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -Uninstall
 ```
+
+It asks what you want: a virtual display or a connected monitor such as a dummy plug to stream, and
+whether the other monitors stay on, all turn off, or one stays on. Press Enter to take the default.
+Run it again to change the settings, update, or uninstall (quit the running app first).
 
 That's the whole setup. The installer adds a global prep command to Sunshine and restarts it, so
 there is nothing to configure in Sunshine and no new app to add. Open Moonlight on the client and
@@ -44,29 +38,9 @@ woke up during the stream isn't left off. The trade-off: a monitor you keep swit
 such as a TV, also comes on after every stream. Only a [dummy plug](#streaming-to-a-dummy-plug) you
 stream to stays off.
 
-## Choosing the monitor to keep
-
-`-KeepOnePhysicalDisplay` keeps the monitor with the lowest pixel rate. To pick one, pass
-`-PhysicalDisplayToKeep` instead (it implies keep-one mode):
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -PhysicalDisplayToKeep DELA0A3
-```
-
-Use a monitor ID, friendly name, device path, or display name such as `\\.\DISPLAY2`. Wildcards
-work and case is ignored. The log lists candidates under `Active physical displays, least demanding first`.
-
 ## Streaming to a dummy plug
 
-`-StreamDisplay` streams to a physical display, such as an HDMI dummy plug, instead of a virtual one.
-The display is off whenever no stream is running. Run both commands at the host, not through Remote
-Desktop. The first lists the connected monitors, the second takes a monitor ID or name from that list:
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -ListDisplays
-
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -StreamDisplay IDVED11
-```
+Pick the plug when the installer asks what to stream. Run it at the host, not through Remote Desktop.
 
 - **On and off:** the installer turns the display off right away. A stream turns it on and makes it
   primary; Quit App, triple-Esc recovery, and a failed start turn it off again. If it is the only monitor
@@ -75,14 +49,31 @@ Desktop. The first lists the connected monitors, the second takes a monitor ID o
   The resolution comes first: with a plug limited to 2560x1440 at 60 Hz, a 3440x1440 client at 120 Hz gets
   that mode, with black bars. The log names the mode. To choose another, add `-Width`, `-Height`, or
   `-RefreshRate` to the do command.
-- **Other monitors:** add `-KeepOnePhysicalDisplay`, `-PhysicalDisplayToKeep`, or
-  `-DisablePhysicalDisplays` as usual. The streamed display never counts as one of them.
-- **Going back:** rerun the installer without `-StreamDisplay`, or uninstall. Either turns the display on
-  again as an ordinary monitor.
+- **Going back:** run the installer again and pick the virtual display, or uninstall. Either turns the
+  display on again as an ordinary monitor.
 
-With a [manual setup](AGENTS.md#manual-setup-and-testing), also copy `Set-StreamDisplay.ps1` and add
-`-StreamDisplay IDVED11` to both the do and the undo command. After setting this up, go through the
-[dummy plug checklist](TROUBLESHOOTING.md#dummy-plug-checklist).
+After setting this up, go through the [dummy plug checklist](TROUBLESHOOTING.md#dummy-plug-checklist).
+
+## Installing with options
+
+For scripts, pass the choices as options; the installer then asks nothing:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/install.ps1))) -StreamDisplay IDVED11 -KeepOnePhysicalDisplay
+```
+
+| Option | Effect |
+| --- | --- |
+| `-StreamDisplay <id or name>` | Stream this monitor instead of a virtual display. Without it, the virtual display is used. |
+| `-KeepOnePhysicalDisplay` | Keep the monitor with the lowest pixel rate on and turn the rest off. |
+| `-PhysicalDisplayToKeep <name>` | Keep this monitor on: monitor ID, friendly name, device path, or display name such as `\\.\DISPLAY2`. Wildcards work. |
+| `-DisablePhysicalDisplays` | Turn every other monitor off (see "If something goes wrong" below). |
+| `-Uninstall` | Remove the setup. |
+
+With no other monitor option, all monitors stay on. The streamed monitor never counts as one of them.
+The log lists candidates to keep under `Active physical displays, least demanding first`. With a
+[manual setup](AGENTS.md#manual-setup-and-testing), also copy `Set-StreamDisplay.ps1` and add
+`-StreamDisplay IDVED11` to both the do and the undo command.
 
 ## If something goes wrong
 

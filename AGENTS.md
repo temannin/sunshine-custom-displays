@@ -142,7 +142,7 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 
 ## Installer parameters
 
-Use the [installer's script-block form](README.md#quickstart) to pass options to a downloaded
+Use the [installer's script-block form](README.md#installing-with-options) to pass options to a downloaded
 copy. The installer identifies its own `global_prep_cmd` entries by the connect and disconnect script
 names, preserves other entries, and backs up an existing config before modifying it as
 `sunshine.conf.bak-YYYYMMDD-HHMMSS`.

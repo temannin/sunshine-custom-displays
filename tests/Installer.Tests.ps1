@@ -1,7 +1,9 @@
-# Tests install.ps1's -StreamDisplay handling: runs the real installer as a script block, as the README
+# Tests install.ps1's questions and -StreamDisplay handling: runs the real installer as a script block, as the README
 # does, with its downloads, service calls and child PowerShell processes replaced by stand-ins.
 # Changes no Sunshine or display settings and needs no administrator rights:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Installer.Tests.ps1
+# -Unattended is used by the test itself, to run the installer where nobody can answer.
+param([switch]$Unattended)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $root = Join-Path ([IO.Path]::GetTempPath()) ('vdd-install-' + [guid]::NewGuid().ToString('N'))
@@ -35,19 +37,62 @@ function global:powershell.exe {
     $global:calls += $call
     if ($script -eq 'Disconnect-VirtualDisplay.ps1') { Remove-Item -LiteralPath $stateFile }
     $global:LASTEXITCODE = [int]($global:failCall -and $call -like $global:failCall)
+    if ($call -eq 'Set-StreamDisplay.ps1 -List' -and -not $global:LASTEXITCODE) { ConvertTo-Json -InputObject @($global:monitors) -Compress }
 }
+$global:answers = @()
+$global:asked = 0
+function global:Read-Host {
+    param($Prompt)
+    $global:asked++
+    if ($global:asked -gt $global:answers.Count) { return '' }
+    return $global:answers[$global:asked - 1]
+}
+function New-Monitor([string]$Id, [string]$Name, [string]$Instance = '1') {
+    [pscustomobject]@{ Target = "\\?\DISPLAY#$Id#$Instance"; MonitorId = $Id; Name = $Name; State = 'on' }
+}
+$acer = New-Monitor 'ACR06C1' 'XV272U'
+$dummy = New-Monitor 'IDVED11' 'AOC28E850.HDR'
+$dell = New-Monitor 'DELA0A3' 'DELL'
+$global:monitors = @($acer, $dummy)
 
 $text = [IO.File]::ReadAllText((Join-Path $repo 'install.ps1'))
 $admin = 'return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'
 if (-not $text.Contains($admin)) { throw 'Could not find the administrator check in install.ps1' }
-$unelevated = [scriptblock]::Create($text.Replace('$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())', '').Replace($admin, 'return $false'))
+$unelevatedText = $text.Replace('$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())', '').Replace($admin, 'return $false')
 $text = $text.Replace('$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())', '').Replace($admin, 'return $true')
-$installer = [scriptblock]::Create($text)
+$canAsk = 'if ($Options.NoPrompt -or -not [Environment]::UserInteractive'
+if (-not $text.Contains($canAsk)) { throw 'Could not find the interactivity check in install.ps1' }
+# $attended has someone to answer, $installer has nobody, and $asRun finds out for itself.
+$asRun = [scriptblock]::Create($text)
+$attended = [scriptblock]::Create($text.Replace($canAsk, "return `$true`n        $canAsk"))
+$installer = [scriptblock]::Create($text.Replace($canAsk, "return `$false`n        $canAsk"))
+$unelevated = [scriptblock]::Create($unelevatedText.Replace($canAsk, "return `$true`n        $canAsk"))
+$unelevatedUnattended = [scriptblock]::Create($unelevatedText.Replace($canAsk, "return `$false`n        $canAsk"))
+
+if ($Unattended) {
+    $env:ProgramData = $root
+    try {
+        New-Item -ItemType Directory -Path $root -Force | Out-Null
+        & $asRun -InstallDirectory $install -SunshineConfigPath $conf *> $null
+        Write-Output "asked $global:asked; $($global:calls -join '; ')"
+    } finally {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    exit 0
+}
 
 # Runs the installer and returns what it did, joined by "; ". Its console output goes to $script:output.
 function Install([hashtable]$Options = @{}) {
     $global:calls = @()
     $script:output = (& $installer -InstallDirectory $install -SunshineConfigPath $conf @Options *>&1 | ForEach-Object { "$_" }) -join "`n"
+    return ($global:calls -join '; ')
+}
+# The same with someone at the console, who gives $Answers and then presses Enter.
+function Ask([string[]]$Answers = @(), [hashtable]$Options = @{}) {
+    $global:calls = @()
+    $global:answers = $Answers
+    $global:asked = 0
+    $script:output = (& $attended -InstallDirectory $install -SunshineConfigPath $conf @Options *>&1 | ForEach-Object { "$_" }) -join "`n"
     return ($global:calls -join '; ')
 }
 function Get-Entry {
@@ -121,13 +166,71 @@ try {
     Assert-Equal $false (Test-Path -LiteralPath (Join-Path $install 'Set-StreamDisplay.ps1')) 'and removes the script after using it'
     Assert-Equal $null (Get-Entry) 'and the prep command'
 
-    Assert-Equal 'Set-StreamDisplay.ps1 -List' (Install @{ ListDisplays = $true }) 'listing the displays does nothing else'
     Assert-Equal '' (Install @{ StreamDisplay = '\\.\DISPLAY2' }) 'a name that can change is refused'
     Assert-Equal $true ($script:output -like '*ERROR: *monitor ID*') 'and it says what to use'
 
     function global:Start-Process { param($FilePath, $Verb, $ArgumentList) $global:relaunched = $ArgumentList[-1] }
     & $unelevated -StreamDisplay "Dave's TV" *> $null
     Assert-Equal $true ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($global:relaunched)) -like "*-StreamDisplay 'Dave''s TV'*") 'the elevated copy gets the display'
+
+    function Get-Relaunch { return [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($global:relaunched)) }
+    Assert-Equal $true ((Get-Relaunch) -notmatch '-NoPrompt|-DisablePhysicalDisplays|-KeepOne') 'and no other choice'
+    & $unelevatedUnattended *> $null
+    Assert-Equal $true ((Get-Relaunch) -like '*-NoPrompt*') 'the elevated copy of an unattended run does not ask either'
+
+    # --- The questions
+    $list = 'Set-StreamDisplay.ps1 -List'
+    Remove-Item -LiteralPath $install -Recurse -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText($conf, "sunshine_name = Host`n")
+    Assert-Equal $list (Ask '3', '', '2') 'declining only lists the monitors'
+    Assert-Equal "sunshine_name = Host`n" ([IO.File]::ReadAllText($conf)) 'and leaves sunshine.conf alone'
+    Assert-Equal $false (Test-Path -LiteralPath $install) 'and installs nothing'
+
+    Assert-Equal "$list; look for the driver; restart Sunshine" (Ask) 'Enter all the way installs the virtual display'
+    Assert-Equal 3 $global:asked 'after asking what to stream, about the other monitors and to confirm'
+    Assert-Equal '' (Get-Extra (Get-Entry).do) 'with all monitors on'
+    Assert-Equal $true ($script:output -like '*Virtual Display Driver was not found*') 'and warns that the driver is missing'
+
+    Assert-Equal "$list; $find; restart Sunshine; $off" (Ask '', 'x', '9', '3') 'the dummy plug can be chosen, after invalid input'
+    Assert-Equal $true ($script:output -like "*'x' is not one of the choices*'9' is not one of the choices*") 'which is asked again'
+    Assert-Equal '-StreamDisplay "IDVED11"' (Get-Extra (Get-Entry).do) 'connect gets its monitor ID'
+
+    $global:monitors = @($acer, $dell, $dummy)
+    Assert-Equal "$list; $find; restart Sunshine; $off" (Ask '', '', '2', '3') 'one monitor can be kept on'
+    Assert-Equal '-KeepOnePhysicalDisplay -PhysicalDisplayToKeep "DELA0A3" -StreamDisplay "IDVED11"' (Get-Extra (Get-Entry).do) 'the chosen one'
+    $keepQuestion = ($script:output -split 'Which monitor stays on\?')[1] -split 'Summary'
+    Assert-Equal $false ($keepQuestion[0] -like '*IDVED11*') 'the streamed monitor is not offered to keep'
+
+    $text = [IO.File]::ReadAllText($conf).Replace('\"IDVED11\"","elevated"', '\"IDVED11\" -Scale 150","elevated"')
+    [IO.File]::WriteAllText($conf, $text)
+    Assert-Equal "$list; $find; $off" (Ask) 'Enter all the way on an existing install does not restart Sunshine'
+    Assert-Equal $text ([IO.File]::ReadAllText($conf)) 'because the choices and hand-added parameters are the defaults'
+
+    $global:monitors = @($acer)
+    Assert-Equal "$list" (Ask) 'an installed stream display that is not connected can be kept'
+    Assert-Equal $text ([IO.File]::ReadAllText($conf)) 'as it was'
+    Assert-Equal $true ($script:output -like "*WARNING: 'IDVED11' is not connected*") 'with a warning'
+
+    $global:failCall = '*-List'
+    Assert-Equal "$list; look for the driver" (Ask '', '1', '1', '2') 'monitors that cannot be listed do not stop the questions'
+    Assert-Equal $true ($script:output -like '*cannot be listed*') 'which say so'
+    $global:failCall = ''
+
+    $twin = New-Monitor 'IDVED11' 'AOC28E850.HDR' '2'
+    $global:monitors = @($dummy, $twin)
+    [void](Ask '', '3')
+    Assert-Equal $true ((Get-Extra (Get-Entry).do) -like '*-StreamDisplay "\\?\DISPLAY#IDVED11#2"*') 'a shared monitor ID is replaced by the device path'
+    $global:monitors = @($acer, $dummy)
+
+    Assert-Equal $true ((Ask '2') -like 'restart Sunshine*') 'an existing install can be uninstalled'
+    Assert-Equal $null (Get-Entry) 'which removes the prep command'
+
+    [void](Ask -Options @{ DisablePhysicalDisplays = $true })
+    Assert-Equal 0 $global:asked 'a choice option skips the questions'
+
+    $hostExe = (Get-Process -Id $PID).Path
+    $result = $null | & $hostExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath -Unattended
+    Assert-Equal 'asked 0; look for the driver; restart Sunshine' "$result" 'with nobody to answer, nothing is asked'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }
