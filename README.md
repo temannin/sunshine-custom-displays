@@ -64,6 +64,7 @@ For scripts, pass the choices as options; the installer then asks nothing:
 
 | Option | Effect |
 | --- | --- |
+| `-ListDisplays` | Only list the connected monitors, to find the `-StreamDisplay` value. Installs nothing. |
 | `-StreamDisplay <id or name>` | Stream this monitor instead of a virtual display. Without it, the virtual display is used. |
 | `-KeepOnePhysicalDisplay` | Keep the monitor with the lowest pixel rate on and turn the rest off. |
 | `-PhysicalDisplayToKeep <name>` | Keep this monitor on: monitor ID, friendly name, device path, or display name such as `\\.\DISPLAY2`. Wildcards work. |

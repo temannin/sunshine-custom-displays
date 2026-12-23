@@ -37,7 +37,7 @@ function global:powershell.exe {
     $global:calls += $call
     if ($script -eq 'Disconnect-VirtualDisplay.ps1') { Remove-Item -LiteralPath $stateFile }
     $global:LASTEXITCODE = [int]($global:failCall -and $call -like $global:failCall)
-    if ($call -eq 'Set-StreamDisplay.ps1 -List' -and -not $global:LASTEXITCODE) { ConvertTo-Json -InputObject @($global:monitors) -Compress }
+    if ($call -eq 'Set-StreamDisplay.ps1 -List -Json' -and -not $global:LASTEXITCODE) { ConvertTo-Json -InputObject @($global:monitors) -Compress }
 }
 $global:answers = @()
 $global:asked = 0
@@ -179,7 +179,7 @@ try {
     Assert-Equal $true ((Get-Relaunch) -like '*-NoPrompt*') 'the elevated copy of an unattended run does not ask either'
 
     # --- The questions
-    $list = 'Set-StreamDisplay.ps1 -List'
+    $list = 'Set-StreamDisplay.ps1 -List -Json'
     Remove-Item -LiteralPath $install -Recurse -Force -ErrorAction SilentlyContinue
     [IO.File]::WriteAllText($conf, "sunshine_name = Host`n")
     Assert-Equal $list (Ask '3', '', '2') 'declining only lists the monitors'
@@ -211,7 +211,11 @@ try {
     Assert-Equal $text ([IO.File]::ReadAllText($conf)) 'as it was'
     Assert-Equal $true ($script:output -like "*WARNING: 'IDVED11' is not connected*") 'with a warning'
 
-    $global:failCall = '*-List'
+    $global:failCall = '*-List*'
+    Assert-Equal "$list" (Ask) 'an installed stream display can be kept when the monitors cannot be listed'
+    Assert-Equal $true ($script:output -like "*Keep 'IDVED11', which could not be checked*WARNING: 'IDVED11' could not be checked*") 'it is reported as unchecked'
+    Assert-Equal $false ($script:output -match 'is not connected( now|;)') 'not as unplugged'
+    Assert-Equal $text ([IO.File]::ReadAllText($conf)) 'and stays as it was'
     Assert-Equal "$list; look for the driver" (Ask '', '1', '1', '2') 'monitors that cannot be listed do not stop the questions'
     Assert-Equal $true ($script:output -like '*cannot be listed*') 'which say so'
     $global:failCall = ''
@@ -227,6 +231,18 @@ try {
 
     [void](Ask -Options @{ DisablePhysicalDisplays = $true })
     Assert-Equal 0 $global:asked 'a choice option skips the questions'
+
+    Remove-Item -LiteralPath $install -Recurse -Force
+    $before = [IO.File]::ReadAllText($conf)
+    $global:calls = @()
+    $global:asked = 0
+    $global:relaunched = $null
+    & $unelevated -ListDisplays -InstallDirectory $install -SunshineConfigPath $conf *> $null
+    Assert-Equal 'Set-StreamDisplay.ps1 -List' ($global:calls -join '; ') 'listing the displays does nothing else'
+    Assert-Equal 0 $global:asked 'asks nothing'
+    Assert-Equal $null $global:relaunched 'needs no elevation'
+    Assert-Equal $false (Test-Path -LiteralPath $install) 'installs nothing'
+    Assert-Equal $before ([IO.File]::ReadAllText($conf)) 'and leaves sunshine.conf alone'
 
     $hostExe = (Get-Process -Id $PID).Path
     $result = $null | & $hostExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath -Unattended

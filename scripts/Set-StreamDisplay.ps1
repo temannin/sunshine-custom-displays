@@ -3,7 +3,7 @@
     Lists the connected monitors, or turns the one used for -StreamDisplay off or on.
 
 .DESCRIPTION
-    install.ps1 runs this to list the monitors it asks about (-List), to check the -StreamDisplay value (-Find), to turn that display off until a
+    install.ps1 runs this to list the connected monitors (-List), to check the -StreamDisplay value (-Find), to turn that display off until a
     stream starts (-Off), and to turn it on again when the option is no longer used (-On). Windows
     remembers the result of -Off and -On. During a stream, Connect-VirtualDisplay.ps1 and
     Disconnect-VirtualDisplay.ps1 switch the display themselves.
@@ -11,13 +11,15 @@
     Run it at the PC: Remote Desktop has its own displays. Exits with code 1 on failure.
 
 .EXAMPLE
-    # The connected monitors, as JSON:
+    # Which value to pass to -StreamDisplay:
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File Set-StreamDisplay.ps1 -List
 #>
 [CmdletBinding(DefaultParameterSetName = 'List')]
 param(
-    # Write the device path, monitor ID, name and state of every connected monitor as JSON. The default.
+    # Show the monitor ID, name and state of every connected monitor. The default.
     [Parameter(ParameterSetName = 'List')][switch]$List,
+    # With -List: write the monitors and their device paths as JSON, for install.ps1's questions.
+    [Parameter(ParameterSetName = 'List')][switch]$Json,
     # Check that -Name matches exactly one connected monitor.
     [Parameter(ParameterSetName = 'Find', Mandatory)][switch]$Find,
     [Parameter(ParameterSetName = 'Off', Mandatory)][switch]$Off,
@@ -44,7 +46,19 @@ try {
     $monitors = @(Get-VddMonitorList -MonitorIdPattern $MonitorIdPattern)
     if (-not $Name) {
         if ($monitors.Count -eq 0) { throw 'No monitors found. Run this at the PC, not through Remote Desktop' }
-        ConvertTo-Json -InputObject $monitors -Compress
+        if ($Json) {
+            ConvertTo-Json -InputObject $monitors -Compress
+            exit 0
+        }
+        Write-Host 'Connected monitors. Pass a monitor ID or name to -StreamDisplay:'
+        Write-Host ''
+        Write-Host ('  {0,-12} {1,-20} {2}' -f 'Monitor ID', 'Name', 'State')
+        foreach ($m in $monitors) {
+            Write-Host ('  {0,-12} {1,-20} {2}' -f $m.MonitorId, $m.Name, $m.State)
+            if (@($monitors | Where-Object { $_.MonitorId -eq $m.MonitorId }).Count -gt 1) {
+                Write-Host "      not the only one with this ID; use its device path: $($m.Target)"
+            }
+        }
         exit 0
     }
 

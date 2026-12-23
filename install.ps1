@@ -15,8 +15,8 @@
 # Without a choice option, at an interactive console, it asks what to stream and what the other
 # monitors do, and offers to uninstall an existing setup.
 # With -StreamDisplay, sessions use a physical display such as an HDMI dummy plug instead of a
-# virtual one, and the installer turns that display off until a stream starts. Uninstalling, or
-# choosing the virtual display again, turns the display on again.
+# virtual one, and the installer turns that display off until a stream starts. -ListDisplays shows the
+# values it accepts. Uninstalling, or choosing the virtual display again, turns the display on again.
 # -Uninstall restores the display if a session is still active, removes the entry, restarts
 # Sunshine, and deletes the scripts.
 #
@@ -36,6 +36,8 @@ param(
     # Passed to both scripts: stream this physical display (e.g. an HDMI dummy plug) instead of a
     # virtual one, and keep it off when no stream is running. Its monitor ID, e.g. IDVED11, or name.
     [string]$StreamDisplay,
+    # Only list the connected monitors with their monitor IDs and names; install nothing.
+    [switch]$ListDisplays,
     # Branch, tag, or commit to download the scripts from.
     [string]$Ref = 'main',
     [string]$Repository = 'temannin/sunshine-custom-displays',
@@ -247,26 +249,30 @@ function Invoke-SunshineVddInstaller {
         return ($LASTEXITCODE -eq 0)
     }
 
-    # The connected monitors as Set-StreamDisplay.ps1 -List reports them, or none if they can't be listed.
-    # It runs from a temporary folder, so that nothing is installed before the answers are confirmed.
-    function Get-ConnectedMonitors {
+    # Runs Set-StreamDisplay.ps1 -List from a temporary folder, so that listing installs nothing.
+    function Invoke-DisplayList([string[]]$Arguments) {
         $directory = Join-Path ([IO.Path]::GetTempPath()) ('sunshine-displays-' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
         try {
             foreach ($f in @('SunshineVdd.psm1', 'Set-StreamDisplay.ps1')) {
                 Invoke-WebRequest -UseBasicParsing -Uri "$rawBase/scripts/$f" -OutFile (Join-Path $directory $f)
             }
-            $output = @(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $directory 'Set-StreamDisplay.ps1') -List)
-            $json = @($output | Where-Object { "$_".StartsWith('[') })
-            if ($LASTEXITCODE -ne 0 -or $json.Count -eq 0) {
-                foreach ($line in $output) { Write-Host $line }
-                return
-            }
-            $monitors = ConvertFrom-Json -InputObject $json[-1]
-            return $monitors
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $directory 'Set-StreamDisplay.ps1') -List @Arguments
         } finally {
             Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+
+    # The connected monitors, or none if they can't be listed.
+    function Get-ConnectedMonitors {
+        $output = @(Invoke-DisplayList @('-Json'))
+        $json = @($output | Where-Object { "$_".StartsWith('[') })
+        if ($LASTEXITCODE -ne 0 -or $json.Count -eq 0) {
+            foreach ($line in $output) { Write-Host $line }
+            return
+        }
+        $monitors = ConvertFrom-Json -InputObject $json[-1]
+        return $monitors
     }
 
     function Test-VirtualDisplayDriver {
@@ -344,10 +350,16 @@ function Invoke-SunshineVddInstaller {
             $labels += "$($m.Name) (monitor ID $($m.MonitorId), $($m.State))"
             $values += $value
         }
-        $absent = $installedStream -and $matching.Count -eq 0
-        if ($absent) {
+        $unmatched = $installedStream -and $matching.Count -eq 0
+        if ($unmatched) {
+            $reason = 'is not connected now'
+            $warning = 'is not connected; streams fail until it is plugged in'
+            if ($monitors.Count -eq 0) {
+                $reason = 'could not be checked'
+                $warning = 'could not be checked; streams fail if it is not connected'
+            }
             $default = $values.Count
-            $labels += "Keep '$installedStream', which is not connected now"
+            $labels += "Keep '$installedStream', which $reason"
             $values += $installedStream
         }
         Write-Host ''
@@ -355,7 +367,7 @@ function Invoke-SunshineVddInstaller {
         $picked = Read-Choice 'What should be streamed?' $labels $default
         $Options.StreamDisplay = $values[$picked]
         $streamText = $labels[$picked]
-        $Options.StreamDisplayAbsent = $absent -and $picked -eq ($values.Count - 1)
+        if ($unmatched -and $picked -eq ($values.Count - 1)) { $Options.StreamDisplayWarning = "'$installedStream' $warning" }
         if (-not $Options.StreamDisplay) { Test-VirtualDisplayDriver }
 
         $default = 0
@@ -435,7 +447,7 @@ function Invoke-SunshineVddInstaller {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Options.InstallDirectory 'Disconnect-VirtualDisplay.ps1') | Out-Host
         }
         if ($Previous -and $Previous -ne $new) { Enable-FormerStreamDisplay $Previous }
-        if ($new -and -not $Options.StreamDisplayAbsent) {
+        if ($new -and -not $Options.StreamDisplayWarning) {
             Write-Step "Turning '$new' off until a stream starts"
             if (-not (Invoke-StreamDisplayScript $Options.InstallDirectory @('-Off', '-Name', $new))) {
                 Write-Problem "Could not turn '$new' off; turn it off in Settings > System > Display (Disconnect this display)"
@@ -462,7 +474,14 @@ function Invoke-SunshineVddInstaller {
         throw '-StreamDisplay cannot contain a double quote (")'
     }
     if ($Options.StreamDisplay -like '\\.\*') {
-        throw "-StreamDisplay needs a monitor ID or name, because Windows can give $($Options.StreamDisplay) to another monitor. Run the installer without options to pick from a list"
+        throw "-StreamDisplay needs a monitor ID or name, because Windows can give $($Options.StreamDisplay) to another monitor. -ListDisplays shows them"
+    }
+
+    if ($Options.ListDisplays) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+        Invoke-DisplayList | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Could not list the displays' }
+        return
     }
 
     if (-not (Test-Admin)) {
@@ -541,8 +560,8 @@ function Invoke-SunshineVddInstaller {
     $streamExtra = ''
     if ($Options.StreamDisplay) {
         Write-Step "Looking for the display to stream: $($Options.StreamDisplay)"
-        if ($Options.StreamDisplayAbsent) {
-            Write-Problem "'$($Options.StreamDisplay)' is not connected; streams fail until it is plugged in"
+        if ($Options.StreamDisplayWarning) {
+            Write-Problem $Options.StreamDisplayWarning
         } elseif (-not (Invoke-StreamDisplayScript $Options.InstallDirectory @('-Find', '-Name', $Options.StreamDisplay))) {
             throw "-StreamDisplay '$($Options.StreamDisplay)' has to match exactly one connected monitor. sunshine.conf was not changed"
         }
@@ -589,6 +608,7 @@ $installerOptions = @{
     KeepOnePhysicalDisplay  = [bool]$KeepOnePhysicalDisplay
     PhysicalDisplayToKeep   = $PhysicalDisplayToKeep
     StreamDisplay           = $StreamDisplay
+    ListDisplays            = [bool]$ListDisplays
     Ref                     = $Ref
     Repository              = $Repository
     InstallDirectory        = $InstallDirectory

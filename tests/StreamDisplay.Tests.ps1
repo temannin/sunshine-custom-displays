@@ -123,8 +123,16 @@ try {
 
     # --- After installing
     Reset-Pc $acerOn, $dummyOn $acer, $dummy
-    $listed = ConvertFrom-Json -InputObject (& (Join-Path $install 'Set-StreamDisplay.ps1') -List -LogPath $log)
+    $listed = ConvertFrom-Json -InputObject (& (Join-Path $install 'Set-StreamDisplay.ps1') -List -Json -LogPath $log)
     Assert-Equal 'ACR06C1 XV272U; IDVED11 AOC28E850.HDR' (@($listed | ForEach-Object { "$($_.MonitorId) $($_.Name)" }) -join '; ') 'the monitors can be listed'
+    $readable = (& (Join-Path $install 'Set-StreamDisplay.ps1') -List *>&1 | ForEach-Object { "$_" }) -join "`n"
+    Assert-Equal $true ($readable -match 'IDVED11\s+AOC28E850\.HDR\s+on, 1920x1080') 'the readable list has monitor ID, name and state'
+    Assert-Equal $false ($readable -like '*device path*') 'and no device path while the IDs differ'
+    Reset-Pc $acerOn $acer, $dummy, $dell
+    $sim::DevicePaths[$dell] = $sim::DevicePaths[$dummy].Replace('UID4353', 'UID4354')
+    $readable = (& (Join-Path $install 'Set-StreamDisplay.ps1') -List *>&1 | ForEach-Object { "$_" }) -join "`n"
+    Assert-Equal $true ($readable.Contains("use its device path: $($sim::DevicePaths[$dell])")) 'a shared monitor ID comes with the device path'
+    Reset-Pc $acerOn, $dummyOn $acer, $dummy
     foreach ($name in 'IDVED11', 'idved11', 'AOC28E850.HDR', 'AOC*', $sim::DevicePaths[$dummy]) {
         Assert-Equal 0 (Set-Stream @{ Find = $true; Name = $name }) "the dummy plug is found by '$name'"
     }
