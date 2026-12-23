@@ -2158,9 +2158,12 @@ function Invoke-VddMods {
                 $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
                 foreach ($prop in $config.PSObject.Properties) {
                     $settings[$prop.Name] = $prop.Value
-                    if ($prop.Value.enabled -ne $true) { continue }
+                    # Strict mode is on, so a setting that may be missing is looked up by name.
+                    if ($prop.Value -isnot [System.Management.Automation.PSCustomObject]) { continue }
+                    $enabled = $prop.Value.PSObject.Properties['enabled']
+                    if (-not $enabled -or $enabled.Value -ne $true) { continue }
                     # "apps" limits a mod to those Sunshine apps; missing or empty means every app.
-                    $apps = @($prop.Value.apps | Where-Object { $_ })
+                    $apps = @($prop.Value.PSObject.Properties | Where-Object { $_.Name -eq 'apps' } | ForEach-Object { $_.Value } | Where-Object { $_ })
                     if ($apps.Count -gt 0 -and $apps -notcontains $env:SUNSHINE_APP_NAME) {
                         Write-VddLog "Mod $($prop.Name): skipped, app '$($env:SUNSHINE_APP_NAME)' is not in its apps list"
                         continue

@@ -61,6 +61,16 @@ try {
     Assert-Equal 0 (@(Get-ChildItem -LiteralPath (Join-Path $state 'mods')).Count) 'no state is left'
     Assert-Equal $false (Test-Path -LiteralPath "$profileFile.lck") 'no lock file is left'
 
+    # A mod of the user's own, next to entries that were written by hand and leave settings out.
+    $ran = Join-Path $root 'ran.txt'
+    [IO.File]::WriteAllText((Join-Path $install 'mods\own.ps1'), "param(`$Phase, `$Settings, `$StatePath)`n[IO.File]::AppendAllText('$ran', `"`$Phase;`")")
+    [IO.File]::WriteAllText((Join-Path $install 'mods.json'), '{"a":{},"b":5,"c":null,"own":{"enabled":true}}')
+    $env:SUNSHINE_APP_NAME = 'Desktop'
+    Invoke-Phase Connect
+    Invoke-Phase Disconnect
+    Assert-Equal 'Connect;Disconnect;' "$(if (Test-Path -LiteralPath $ran) { [IO.File]::ReadAllText($ran) })" 'a mod without an apps list runs for every app, whatever the other entries look like'
+    $env:SUNSHINE_APP_NAME = 'RuneLite'
+
     Set-Mod $true
     Remove-Item -LiteralPath $profileFile
     Invoke-Phase Connect

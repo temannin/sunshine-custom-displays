@@ -99,6 +99,7 @@ Mods are optional scripts that run when a session starts and ends. All are off b
 [installer](#quickstart) lists them after the setup, and under **Add or remove mods** when you run it
 again. Pick one to set it up, turn it on, reinstall it, or remove it. The list has only mods reviewed and
 merged into this repository; to offer yours, [open a pull request](AGENTS.md#adding-a-mod-to-the-catalog).
+You can also use [your own script](#your-own-mods) without that.
 
 Each mod also has its own one-line installer in `mods/<name>/`. A mod with an `apps` list
 runs only when you launch one of those apps from Moonlight, using the names shown there. Leave the
@@ -112,5 +113,36 @@ list empty to run it for every app. Settings live in `C:\ProgramData\SunshineVir
   ```powershell
   irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/mods/runelite/install.ps1 | iex
   ```
+
+### Your own mods
+
+> **At your own risk.** Your own mods run as administrator every time a stream starts and ends. They are
+> not reviewed or supported by this project, which takes no responsibility for what they do. Only add a
+> script you wrote or have read and trust.
+
+In the installer's list of mods, choose **Add your own mod** and give the full path of a `.ps1` file on
+the PC. Its name can have letters, digits, `-` and `_`, and must differ from the other mods. The
+installer copies it, turns it on, and lists it as `custom`, so you can turn it off or remove it there. To
+use a changed script, remove the mod and add it again; its settings are kept.
+
+Sunshine runs the script with Windows PowerShell 5.1 and waits for it, so keep it quick:
+
+```powershell
+param([string]$Phase, $Settings, [string]$StatePath)
+if ($Phase -eq 'Connect') {
+    # A stream started. Save what you change, unless the last session was never undone.
+    if (-not (Test-Path -LiteralPath $StatePath)) { 'old value' | Set-Content -LiteralPath $StatePath }
+} elseif (Test-Path -LiteralPath $StatePath) {
+    # The session ended ($Phase is Disconnect). Put it back, then delete the file.
+    Remove-Item -LiteralPath $StatePath
+}
+```
+
+- `$Settings` is the mod's entry in `mods.json`. Add settings of your own there, or app names to `apps`.
+  PowerShell's strict mode is on, so reading a setting that isn't there is an error.
+- `$StatePath` is a file for the mod to use. While it exists, the mod also runs at the end of a session
+  when it is off, so delete it once everything is put back.
+- `SUNSHINE_*` environment variables such as `SUNSHINE_APP_NAME` are available. Output and errors go to
+  the [log](TROUBLESHOOTING.md#common-problems); an error never stops the stream.
 
 Parameters, uninstall details, and internals are in [AGENTS.md](AGENTS.md).

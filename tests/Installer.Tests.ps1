@@ -342,7 +342,7 @@ try {
     $global:remote['mods/new/install.ps1'] = 'param([switch]$Uninstall, $InstallDirectory, $SunshineConfigPath, $ServiceName, [switch]$NoServiceRestart, $Ref, $Repository) $global:calls += "new mod: $Uninstall"'
     Assert-Equal 'new mod: False' (Ask '3', '1', '1') 'a mod added to the catalog can be added without changing the installer'
     Assert-Equal 6 ([regex]::Matches($script:output, 'Skipped an invalid or repeated entry').Count) 'invalid entries are skipped'
-    Assert-Equal $true ($script:output -like '*1. New mod*2. None, finish*') 'and not listed'
+    Assert-Equal $true ($script:output -like '*1. New mod*2. Add your own mod*3. None, finish*') 'and not listed'
 
     [IO.File]::WriteAllText($modsJson, '{ broken')
     Assert-Equal '' (Ask '3', '1', '1') 'a mods.json that cannot be read stops the mods section'
@@ -354,11 +354,100 @@ try {
         $global:remote['mods/catalog.json'] = $bad
         [IO.File]::WriteAllText($conf, "sunshine_name = Host`n")
         Assert-Equal "$list; look for the driver; restart Sunshine" (Ask) "the setup works with the catalog '$bad'"
-        Assert-Equal $true ($script:output -like '*Done. Connect from*WARNING: Mods cannot be added or removed now*' -and $script:output -notlike '*ERROR*') 'and says that mods are unavailable'
+        Assert-Equal $true ($script:output -like '*Done. Connect from*WARNING: The list of mods cannot be read, so none can be added now*' -and $script:output -notlike '*ERROR*') 'and says that mods are unavailable'
     }
     $global:remote['mods/catalog.json'] = '{"mods":[]}'
     [void](Ask '3')
-    Assert-Equal $true ($script:output -like '*There are no mods to add*') 'an empty catalog is no problem'
+    Assert-Equal $true ($script:output -like '*1. Add your own mod*2. None, finish*') 'an empty catalog is no problem'
+
+    # --- The user's own mods. With only RuneLite in the catalog, 2 is "Add your own mod".
+    $global:remote.Remove('mods/catalog.json')
+    $sources = Join-Path $root 'my scripts'
+    New-Item -ItemType Directory -Path $sources -Force | Out-Null
+    function New-Source([string]$Name, [string]$Text = '# x') {
+        $path = Join-Path $sources $Name
+        [IO.File]::WriteAllText($path, $Text)
+        return $path
+    }
+    $ran = Join-Path $root 'ran.txt'
+    $source = New-Source 'lights.ps1' "param(`$Phase, `$Settings, `$StatePath)`n[IO.File]::AppendAllText('$ran', `"`$Phase `$(`$Settings.color);`")"
+    $copy = Join-Path $install 'mods\lights.ps1'
+    $settings = '{"runelite-stretched-mode":{"enabled":false,"apps":["RuneLite"],"profile":"Main"},"by-hand":{"enabled":true},"lights":{"enabled":false,"apps":[],"color":"red"}}'
+    [IO.File]::WriteAllText($modsJson, $settings)
+
+    Assert-Equal '' (Ask '3', '2', $source) 'pressing Enter at the warning does not add the script'
+    Assert-Equal $false (Test-Path -LiteralPath $copy) 'so it is not copied'
+    Assert-Equal $settings ([IO.File]::ReadAllText($modsJson)) 'and mods.json stays as it was'
+    Assert-Equal $true ($script:output -like '*WARNING: *lights.ps1 will run as administrator*takes no responsibility*at your own risk*2. No (default)*') 'the warning says what adding it means'
+
+    Assert-Equal '' (Ask '3', '2', "`"$source`"", '1') 'a script on this PC can be added, without restarting Sunshine'
+    Assert-Equal ([IO.File]::ReadAllText($source)) ([IO.File]::ReadAllText($copy)) 'it is copied into the mods folder'
+    Assert-Equal $true ($script:output -like '*lights `[on, custom`]*') 'and listed as custom'
+    Assert-Equal 'True red' "$((Get-Mods).lights.enabled) $((Get-Mods).lights.color)" 'it is on and keeps settings that were there'
+    Assert-Equal 'False Main True' "$((Get-Mods).'runelite-stretched-mode'.enabled) $((Get-Mods).'runelite-stretched-mode'.profile) $((Get-Mods).'by-hand'.enabled)" 'other mods keep theirs'
+
+    Import-Module (Join-Path $install 'SunshineVdd.psm1') -Force -DisableNameChecking
+    Invoke-VddMods -Phase Connect -ScriptDirectory $install -StateDirectory $stateDirectory
+    Assert-Equal 'Connect red;' "$(if (Test-Path -LiteralPath $ran) { [IO.File]::ReadAllText($ran) })" 'connect runs it with its settings'
+
+    [void](Ask '3', '2', '2')
+    Assert-Equal $true ($script:output -like '*lights `[on, custom`]*lights `[off, custom`]*') 'it can be turned off'
+    [void](Ask '3', '2', '1')
+    Assert-Equal $true ($script:output -like '*lights `[off, custom`]*lights `[on, custom`]*') 'and on again'
+
+    $refused = @(
+        @((New-Source 'runelite-stretched-mode.ps1'), 'is the name of a mod in the list', 'the name of a mod in the catalog'),
+        @($source, 'already exists', 'the name of an installed mod'),
+        @((New-Source 'my mod.ps1'), 'cannot be used as a mod name', 'a name with a space'),
+        @((New-Source 'a.b.ps1'), 'cannot be used as a mod name', 'a name with a dot'),
+        @((New-Source 'tool.txt'), 'is not a .ps1 file', 'another kind of file'),
+        @((Join-Path $sources 'missing.ps1'), 'was not found', 'a missing file'),
+        @('lights.ps1', 'full path', 'a relative path'),
+        @('https://example.com/mod.ps1', 'full path', 'a web address'),
+        @('\\server\share\mod.ps1', 'full path', 'a network path'),
+        @('//server/share/mod.ps1', 'full path', 'a network path with slashes'))
+    $before = [IO.File]::ReadAllText($modsJson)
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $install 'mods')).Count
+    foreach ($case in $refused) {
+        $global:downloads = @()
+        [void](Ask '3', '3', $case[0])
+        Assert-Equal $true ($script:output -like "*WARNING: *$($case[1])*" -and $script:output -notlike '*own risk*') "$($case[2]) is refused"
+        Assert-Equal 'mods/catalog.json' (($global:downloads | ForEach-Object { $_ -replace '^.*/main/', '' }) -join ',') 'and nothing but the list is downloaded'
+    }
+    Assert-Equal $before ([IO.File]::ReadAllText($modsJson)) 'refused scripts leave mods.json alone'
+    Assert-Equal $files @(Get-ChildItem -LiteralPath (Join-Path $install 'mods')).Count 'and the mods folder'
+
+    $modState = Join-Path $stateDirectory 'mods\lights.json'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $modState) -Force | Out-Null
+    [IO.File]::WriteAllText($modState, '{}')
+    [void](Ask '3', '2')
+    Assert-Equal $true ($script:output -like '*WARNING: A stream is still using this mod*') 'removing it while it has something to undo gives a warning'
+    Assert-Equal $true ((Test-Path -LiteralPath $copy) -and (Test-Path -LiteralPath $modState)) 'and Enter keeps the mod and its state'
+    Remove-Item -LiteralPath $modState
+
+    $global:remote['mods/catalog.json'] = $null
+    [void](Ask '3', '1', '2')
+    Assert-Equal $true ($script:output -like '*1. lights `[on, custom`]*2. None, finish*lights `[off, custom`]*') 'without the catalog, the own mods can still be managed but not added'
+    $global:remote['mods/catalog.json'] = "{`"mods`":[$($good.Replace('new-mod', 'lights'))]}"
+    [void](Ask '3', '1', '2')
+    Assert-Equal $true ($script:output -like '*1. lights `[off, custom`]*1. New mod `[not installed`]*' -and $script:output -notlike '*1. lights*2. New mod*') 'an own mod hides a catalog mod of the same name until it is removed'
+    $global:remote.Remove('mods/catalog.json')
+    Assert-Equal $false (Test-Path -LiteralPath $copy) 'removing it deletes the copy'
+    Assert-Equal $true (Test-Path -LiteralPath $source) 'but not the original'
+    Assert-Equal 'False red' "$((Get-Mods).lights.enabled) $((Get-Mods).lights.color)" 'it is off in mods.json and keeps its settings'
+    Assert-Equal $true (Get-Mods).'by-hand'.enabled 'and other mods stay on'
+
+    [IO.File]::WriteAllText($modsJson, '{"lights":5}')
+    [void](Ask '3', '2', $source, '1')
+    Assert-Equal $true ($script:output -like '*WARNING: *lights entry*not a JSON object*') 'a mods.json entry that cannot be used is reported'
+    Assert-Equal $false (Test-Path -LiteralPath $copy) 'and no copy stays behind'
+    Remove-Item -LiteralPath $modsJson
+
+    [IO.File]::WriteAllText($module, '# from before mods')
+    [void](Ask '3', '2', $source, '1')
+    Assert-Equal $true ($script:output -like '*WARNING: The installed scripts cannot run mods*' -and -not (Test-Path -LiteralPath $copy)) 'scripts without mod support get no own mod either'
+    [IO.File]::WriteAllText($module, $moduleText)
+
     $global:remote = @{}
     $global:downloads = @()
     [void](Install)
