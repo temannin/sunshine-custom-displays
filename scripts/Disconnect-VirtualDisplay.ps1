@@ -11,11 +11,14 @@
        device was enabled before the stream (pass -KeepDriverEnabled to leave it on).
     3. Applies the display layout saved when the stream started to the physical monitors. Saved
        paths are matched to the connected monitors by device path, because adapter IDs change
-       when the driver restarts or the PC reboots.
-    4. If that fails, asks Windows to apply the layout it remembers for the connected displays.
+       when the driver restarts or the PC reboots. Every other connected physical
+       monitor is turned on too, including one that was switched off before the stream.
+    4. If that fails, asks Windows to apply the layout it remembers for the connected displays,
+       and turns on any connected physical monitor that layout leaves off.
     5. Checks that no virtual display is left on the desktop, that the saved primary display is
        primary again, and that every monitor the connect script turned off
        (-DisablePhysicalDisplays, -KeepOnePhysicalDisplay) and that is still connected is back on.
+       A monitor that is not in the saved layout and is still off is only logged, not a failure.
     6. Undoes the mods that ran on connect (see mods.json), whether or not the restore worked.
     Any failure exits with code 1 and keeps the saved state for a retry.
 
@@ -126,7 +129,7 @@ try {
         if ($DisableDriver) {
             $device = Get-VddDevice -HardwareIds $DeviceHardwareId -FriendlyNames $DeviceFriendlyName
             $problem = Remove-VirtualDisplay -InstanceId $device.InstanceId
-            $applied = Restore-VddDisplayDatabase -AccessWaitSeconds $DesktopAccessWaitSeconds
+            $applied = Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -AccessWaitSeconds $DesktopAccessWaitSeconds
             Write-VddDisplayList 'Displays after restore:'
             if ($problem) { throw "Could not remove the virtual display: $problem" }
             if (-not $applied) { throw "Could not apply Windows' remembered display layout" }
@@ -190,7 +193,7 @@ try {
         Write-VddLog 'Step 4: not needed'
     } else {
         Write-VddLog 'Step 4: applying the Windows display database layout instead'
-        $databaseApplied = Restore-VddDisplayDatabase -AccessWaitSeconds $DesktopAccessWaitSeconds
+        $databaseApplied = Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -AccessWaitSeconds $DesktopAccessWaitSeconds
     }
 
     # Last resort if the driver could not be disabled: take the virtual display off the desktop.
@@ -227,11 +230,25 @@ try {
             $failures += "the primary display is '$currentPrimary', expected '$savedPrimary'"
         }
     }
+    # Not a failure if one is still off: the saved layout is back, and a retry would not go better.
+    $unsaved = @()
+    if ($savedTargets.Count -gt 0) { $unsaved = @(Get-VddUnsavedTargets -SavedTargets $savedTargets -MonitorIdPattern $MonitorIdPattern) }
+    if ($unsaved.Count -gt 0) {
+        $activeNow = @(Get-VddSnapshotTargets -Snapshot ([SunshineVdd.Ccd]::Query($true)))
+        foreach ($t in $unsaved) {
+            if ($activeNow -contains $t) {
+                Write-VddLog "Monitor that was not in the saved layout is on: $t"
+            } else {
+                Write-VddLog "Monitor that was not in the saved layout is off; turn it on in Settings > System > Display: $t" 'WARN'
+            }
+        }
+    }
     if ($state.PSObject.Properties['DeactivatedTargets'] -and $state.DeactivatedTargets) {
         $connected = Get-VddConnectedTargets
         $activeNow = @(Get-VddSnapshotTargets -Snapshot ([SunshineVdd.Ccd]::Query($true)))
         foreach ($t in @($state.DeactivatedTargets | ForEach-Object { [string]$_ })) {
             if ($MonitorIdPattern -and $t -like "*$MonitorIdPattern*") { continue }
+            if ($unsaved -contains $t) { continue }
             if ($savedTargets.Count -gt 0 -and $savedTargets -notcontains $t) {
                 Write-VddLog "Monitor turned off for the stream is not in the saved layout; not checking it: $t" 'WARN'
             } elseif (-not $connected.ContainsKey($t)) {

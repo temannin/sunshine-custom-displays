@@ -186,7 +186,7 @@ function Invoke-Rollback {
         }
     } catch { Write-VddLog "Layout restore failed: $_" 'ERROR' }
     if (-not $restored) {
-        try { [void](Restore-VddDisplayDatabase) } catch { Write-VddLog "Database restore failed: $_" 'ERROR' }
+        try { [void](Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern) } catch { Write-VddLog "Database restore failed: $_" 'ERROR' }
     }
     Write-VddDisplayList 'Displays after rollback:'
 }
