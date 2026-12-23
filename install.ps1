@@ -14,7 +14,8 @@
 #   4. Restarts the Sunshine service so it reads the new configuration.
 # Without a choice option, at an interactive console, it asks what to stream and what the other
 # monitors do, and offers to uninstall an existing setup. It also lists the mods in this repository's
-# mods/catalog.json, and adds or removes them with each mod's own install.ps1.
+# mods/catalog.json, and adds or removes them with each mod's own install.ps1. The user can also add
+# their own mod from a .ps1 file on this PC, at their own risk.
 # With -StreamDisplay, sessions use a physical display such as an HDMI dummy plug instead of a
 # virtual one, and the installer turns that display off until a stream starts. -ListDisplays shows the
 # values it accepts. Uninstalling, or choosing the virtual display again, turns the display on again.
@@ -62,6 +63,8 @@ function Invoke-SunshineVddInstaller {
     $rawBase = "https://raw.githubusercontent.com/$($Options.Repository)/$($Options.Ref)"
     # Connect and undo keep their state here, whatever the install directory is.
     $stateDirectory = Join-Path $env:ProgramData 'SunshineVirtualDisplay\state'
+    # A mod's name becomes a file name. Connect and undo accept the same characters.
+    $modNamePattern = '^[A-Za-z0-9][A-Za-z0-9_-]*\z'
 
     function Write-Step([string]$Message) { Write-Host "==> $Message" -ForegroundColor Cyan }
     function Write-Note([string]$Message) { Write-Host "    $Message" }
@@ -452,7 +455,7 @@ function Invoke-SunshineVddInstaller {
         foreach ($mod in $catalog.mods) {
             # Both names become part of a path, so they can't lead out of the mods folder.
             $valid = $null -ne $mod
-            foreach ($name in @('name', 'folder')) { if ("$($mod.$name)" -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*\z') { $valid = $false } }
+            foreach ($name in @('name', 'folder')) { if ("$($mod.$name)" -notmatch $modNamePattern) { $valid = $false } }
             foreach ($name in @('title', 'description')) { if ($mod.$name -isnot [string] -or -not $mod.$name.Trim()) { $valid = $false } }
             if (-not $valid -or $seen -contains $mod.name) {
                 Write-Problem "Skipped an invalid or repeated entry in mods/catalog.json: '$($mod.name)'"
@@ -463,28 +466,37 @@ function Invoke-SunshineVddInstaller {
         }
     }
 
+    function Get-ModScriptPath([string]$Name) { return (Join-Path $Options.InstallDirectory "mods\$Name.ps1") }
+
+    # mods.json as an object, which is empty when there is no such file.
+    function Read-ModsConfig {
+        $path = Join-Path $Options.InstallDirectory 'mods.json'
+        $text = ''
+        if (Test-Path -LiteralPath $path) { $text = [IO.File]::ReadAllText($path) }
+        if (-not $text.Trim()) { return [pscustomobject]@{} }
+        try { $config = ConvertFrom-Json -InputObject $text } catch { throw "$path is not valid JSON; fix it by hand first" }
+        if ($config -isnot [System.Management.Automation.PSCustomObject]) { throw "$path is not a JSON object; fix it by hand first" }
+        return $config
+    }
+
     # Whether a mod is 'on', 'off' (its script is there but mods.json doesn't enable it) or 'not installed'.
     function Get-ModState([string]$Name) {
-        $path = Join-Path $Options.InstallDirectory 'mods.json'
-        $config = $null
-        if (Test-Path -LiteralPath $path) {
-            $text = [IO.File]::ReadAllText($path)
-            try { if ($text.Trim()) { $config = ConvertFrom-Json -InputObject $text } } catch {
-                throw "$path is not valid JSON; fix it by hand first"
-            }
-        }
-        if (-not (Test-Path -LiteralPath (Join-Path $Options.InstallDirectory "mods\$Name.ps1"))) { return 'not installed' }
-        if ($config.$Name.enabled -eq $true) { return 'on' }
+        $entry = (Read-ModsConfig).PSObject.Properties[$Name]
+        if (-not (Test-Path -LiteralPath (Get-ModScriptPath $Name))) { return 'not installed' }
+        if ($entry -and $entry.Value.enabled -eq $true) { return 'on' }
         return 'off'
+    }
+
+    function Test-ModSupport([string]$Title) {
+        $module = Join-Path $Options.InstallDirectory 'SunshineVdd.psm1'
+        if ((Test-Path -LiteralPath $module) -and [IO.File]::ReadAllText($module) -match 'function Invoke-VddMods\b') { return $true }
+        Write-Problem "The installed scripts cannot run mods. Choose 'Change settings or update' first, then add $Title"
+        return $false
     }
 
     # Runs a mod's own install.ps1 as a script block, like its one-line command does.
     function Invoke-ModInstaller($Mod, [bool]$Remove) {
-        $module = Join-Path $Options.InstallDirectory 'SunshineVdd.psm1'
-        if (-not $Remove -and -not ((Test-Path -LiteralPath $module) -and [IO.File]::ReadAllText($module) -match 'function Invoke-VddMods\b')) {
-            Write-Problem "The installed scripts cannot run mods. Choose 'Change settings or update' first, then add $($Mod.title)"
-            return
-        }
+        if (-not $Remove -and -not (Test-ModSupport $Mod.title)) { return }
         $parameters = @{
             Uninstall          = $Remove
             InstallDirectory   = $Options.InstallDirectory
@@ -507,38 +519,161 @@ function Invoke-SunshineVddInstaller {
         if ($state -ne $expected) { Write-Problem "$($Mod.title) should be $expected now, but is $state. See the messages above" }
     }
 
+    # The names of the user's own mods: "custom" in mods.json marks the ones added here, so that scripts
+    # put in the mods folder by hand are left alone.
+    function Get-CustomMods {
+        foreach ($property in (Read-ModsConfig).PSObject.Properties) {
+            if ($property.Name -match $modNamePattern -and $property.Value.custom -eq $true -and
+                (Test-Path -LiteralPath (Get-ModScriptPath $property.Name))) { $property.Name }
+        }
+    }
+
+    # Sets "enabled" and the "custom" mark of the user's own mod in mods.json, and keeps everything else.
+    function Set-CustomMod([string]$Name, [bool]$Enabled, [bool]$Custom) {
+        $path = Join-Path $Options.InstallDirectory 'mods.json'
+        $config = Read-ModsConfig
+        $property = $config.PSObject.Properties[$Name]
+        if ($property -and $null -ne $property.Value) {
+            $entry = $property.Value
+            if ($entry -isnot [System.Management.Automation.PSCustomObject]) { throw "The $Name entry in $path is not a JSON object; fix it by hand first" }
+        } else {
+            $entry = [pscustomobject][ordered]@{ enabled = $false; apps = @() }
+            Add-Member -InputObject $config -NotePropertyName $Name -NotePropertyValue $entry -Force
+        }
+        Add-Member -InputObject $entry -NotePropertyName 'enabled' -NotePropertyValue $Enabled -Force
+        if ($Custom) { Add-Member -InputObject $entry -NotePropertyName 'custom' -NotePropertyValue $true -Force } else { $entry.PSObject.Properties.Remove('custom') }
+        $json = (ConvertTo-Json -InputObject $config -Depth 20) + [Environment]::NewLine
+        if (Test-Path -LiteralPath $path) {
+            $backup = '{0}.bak-{1}' -f $path, (Get-Date -Format 'yyyyMMdd-HHmmss')
+            Copy-Item -LiteralPath $path -Destination $backup
+            Write-Note "Backed up mods.json to $backup"
+        }
+        [IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Note "Updated $path"
+    }
+
+    # Why the file can't be added as the user's own mod, or '' when it can.
+    function Get-CustomModProblem([string]$Path, [string[]]$CatalogNames) {
+        $local = 'Give the full path of a file on this PC. Web addresses and network folders are not accepted'
+        try {
+            if (-not [IO.Path]::IsPathRooted($Path)) { return $local }
+            $full = [IO.Path]::GetFullPath($Path)
+            if ($Path -match '^[\\/]{2}' -or $full -match '^[\\/]{2}') { return $local }
+            if ((New-Object IO.DriveInfo ([IO.Path]::GetPathRoot($full))).DriveType -eq [IO.DriveType]::Network) { return $local }
+        } catch { return $local }
+        if ([IO.Path]::GetExtension($full) -ne '.ps1') { return "$full is not a .ps1 file" }
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return "$full was not found" }
+        $name = [IO.Path]::GetFileNameWithoutExtension($full)
+        if ($name -notmatch $modNamePattern -or $name -match '^(con|prn|aux|nul|com\d|lpt\d)\z') {
+            return "'$name' cannot be used as a mod name. Rename the file: letters, digits, - and _ only, starting with a letter or digit"
+        }
+        if ($CatalogNames -contains $name) { return "'$name' is the name of a mod in the list. Rename your file" }
+        $target = Get-ModScriptPath $name
+        if (Test-Path -LiteralPath $target) { return "$target already exists. Rename your file, or remove that mod first" }
+        return ''
+    }
+
+    # Asks for a script on this PC and adds it as the user's own mod.
+    function Add-CustomMod([string[]]$CatalogNames) {
+        if (-not (Test-ModSupport 'your own')) { return }
+        Write-Host ''
+        Write-Host 'Your own mod is a PowerShell script on this PC. The Mods section of the README says what it has to do.'
+        # "Copy as path" in Explorer puts quotes around the path.
+        $path = "$(Read-Host 'Full path of the .ps1 file, or press Enter to go back')".Trim().Trim('"')
+        if (-not $path) { return }
+        $problem = Get-CustomModProblem $path $CatalogNames
+        if ($problem) {
+            Write-Problem $problem
+            return
+        }
+        $source = [IO.Path]::GetFullPath($path)
+        $name = [IO.Path]::GetFileNameWithoutExtension($source)
+        Write-Host ''
+        Write-Problem "$source will run as administrator every time a stream starts and ends"
+        Write-Note 'Custom mods are not reviewed or supported by this project, which takes no responsibility for them.'
+        Write-Note 'You use them at your own risk. Only add a script you wrote or have read and trust.'
+        if ((Read-Choice "Add '$name' at your own risk?" @('Yes, add it and turn it on', 'No') 1) -ne 0) { return }
+
+        $target = Get-ModScriptPath $name
+        New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+        [IO.File]::Copy($source, $target, $false)
+        try {
+            Unblock-File -LiteralPath $target
+            Set-CustomMod $name $true $true
+        } catch {
+            Remove-Item -LiteralPath $target -Force
+            throw
+        }
+        Write-Step "Added your own mod '$name' and turned it on"
+        Write-Note "It is a copy: after changing $source, remove the mod and add it again."
+        Write-Note 'It runs for every app unless its "apps" list in mods.json names some.'
+    }
+
     # Lists the mods and adds or removes the ones the user picks. A problem here never affects the
     # rest of the setup.
     function Read-Mods {
         try {
-            $mods = @(Get-ModCatalog)
-            if ($mods.Count -eq 0) {
-                Write-Note 'There are no mods to add'
-                return
+            $catalog = @()
+            $catalogRead = $false
+            try {
+                $catalog = @(Get-ModCatalog)
+                $catalogRead = $true
+            } catch {
+                Write-Problem "The list of mods cannot be read, so none can be added now: $($_.Exception.Message)"
             }
             while ($true) {
+                $custom = @(Get-CustomMods)
+                # The user's own mod hides one of the same name that was added to the catalog later.
+                $mods = @($catalog | Where-Object { $custom -notcontains $_.name })
+                $mods += @($custom | ForEach-Object { [pscustomobject]@{ name = $_; title = $_; description = 'Your own script, not supported by this project' } })
+                # Without the catalog, a new mod's name can't be checked against it.
+                if (-not $catalogRead -and $mods.Count -eq 0) { return }
                 $states = @($mods | ForEach-Object { Get-ModState $_.name })
                 $labels = @()
-                for ($i = 0; $i -lt $mods.Count; $i++) { $labels += "$($mods[$i].title) [$($states[$i])]: $($mods[$i].description)" }
+                for ($i = 0; $i -lt $mods.Count; $i++) {
+                    $mark = ''
+                    if ($custom -contains $mods[$i].name) { $mark = ', custom' }
+                    $labels += "$($mods[$i].title) [$($states[$i])$mark]: $($mods[$i].description)"
+                }
+                if ($catalogRead) { $labels += 'Add your own mod from a .ps1 file on this PC' }
+                $labels += 'None, finish'
                 Write-Host ''
                 Write-Host 'Mods are optional scripts that run when a stream starts and ends.'
-                $picked = Read-Choice 'Which mod do you want to add or remove?' ($labels + 'None, finish') $mods.Count
-                if ($picked -eq $mods.Count) { return }
+                $picked = Read-Choice 'Which mod do you want to add or remove?' $labels ($labels.Count - 1)
+                if ($picked -eq $labels.Count - 1) { return }
+                if ($picked -eq $mods.Count) {
+                    Add-CustomMod @($catalog | ForEach-Object { $_.name })
+                    continue
+                }
 
                 $mod = $mods[$picked]
+                $isCustom = $custom -contains $mod.name
                 $actions = @('Add it')
-                if ($states[$picked] -eq 'on') { $actions = @('Remove it', 'Reinstall it') }
+                if ($states[$picked] -eq 'on') { $actions = @('Remove it', $(if ($isCustom) { 'Turn it off' } else { 'Reinstall it' })) }
                 if ($states[$picked] -eq 'off') { $actions = @('Turn it on', 'Remove it') }
                 $actions += 'Go back'
                 $default = 0
+                $question = "$($mod.title): what do you want to do?"
                 Write-Host ''
-                Write-Host "About this mod: https://github.com/$($Options.Repository)/blob/$($Options.Ref)/mods/$($mod.folder)/README.md"
+                if (-not $isCustom) {
+                    Write-Host "About this mod: https://github.com/$($Options.Repository)/blob/$($Options.Ref)/mods/$($mod.folder)/README.md"
+                    $question += ' Sunshine may restart, which ends a running stream.'
+                }
                 if (Test-Path -LiteralPath (Join-Path $stateDirectory "mods\$($mod.name).json")) {
                     Write-Problem 'A stream is still using this mod. Quit App in Moonlight first, or what the mod changed may not be put back'
                     $default = $actions.Count - 1
                 }
-                $action = $actions[(Read-Choice "$($mod.title): what do you want to do? Sunshine may restart, which ends a running stream." $actions $default)]
-                if ($action -ne 'Go back') { Invoke-ModInstaller $mod ($action -eq 'Remove it') }
+                $action = $actions[(Read-Choice $question $actions $default)]
+                if ($action -eq 'Go back') { continue }
+                if (-not $isCustom) {
+                    Invoke-ModInstaller $mod ($action -eq 'Remove it')
+                } elseif ($action -eq 'Remove it') {
+                    Set-CustomMod $mod.name $false $false
+                    Remove-Item -LiteralPath (Get-ModScriptPath $mod.name) -Force
+                    Write-Step "Removed your own mod '$($mod.name)'. Its settings in mods.json are kept"
+                } elseif ($action -eq 'Turn it off' -or (Test-ModSupport $mod.title)) {
+                    Set-CustomMod $mod.name ($action -eq 'Turn it on') $true
+                }
             }
         } catch {
             Write-Problem "Mods cannot be added or removed now: $($_.Exception.Message)"

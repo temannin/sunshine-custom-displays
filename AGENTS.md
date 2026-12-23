@@ -141,7 +141,11 @@ See the [README](README.md) for installation, streaming modes, and recovery step
   `-Ref` (`Read-Mods`), and runs the chosen mod's `install.ps1` from there as a script block, with
   `-Uninstall` to remove it. A mod is installed when `mods\<name>.ps1` exists in the install directory,
   and on when `mods.json` also enables it. Mods run elevated, so never list or accept one from another
-  repository. A catalog that can't be read only skips the mods section.
+  repository. A catalog that can't be read only leaves out its mods and adding new ones.
+- The mods section can also add the user's own script (`Add-CustomMod`), only from a local file and after
+  a warning that defaults to No. It copies the file to `mods\<name>.ps1` and sets `"custom": true` in its
+  `mods.json` entry. Only marked entries are listed as custom; scripts put there by hand are left alone.
+  Removing one deletes the copy and the mark and keeps its other settings.
 - Run `tests/Mods.Tests.ps1` in Windows PowerShell 5.1 to test mods against temporary files.
 - Run `tests/RuneLiteInstaller.Tests.ps1` in Windows PowerShell 5.1 to test the RuneLite installer's
   `apps.json` and `mods.json` edits. It loads functions out of `mods/runelite/install.ps1` by name.
