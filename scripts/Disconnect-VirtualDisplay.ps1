@@ -22,6 +22,11 @@
     6. Undoes the mods that ran on connect (see mods.json), whether or not the restore worked.
     Any failure exits with code 1 and keeps the saved state for a retry.
 
+    After a stream of a physical display (Connect-VirtualDisplay.ps1 -StreamDisplay), step 2 is
+    skipped, and steps 3 to 5 leave that display off instead of turning it on. If no other monitor is
+    connected it stays on, because Windows needs one. Without saved state, -StreamDisplay still turns
+    that display off if it is on.
+
     Sunshine runs this only when the app session ends (Quit in Moonlight, closing the app in the
     Sunshine web UI, starting a different app, or Sunshine stopping), not when a client merely
     disconnects. See README "Ending the session".
@@ -43,6 +48,9 @@ param(
     [string[]]$AdapterName = @('Virtual Display Driver', 'IddSampleDriver Device HDR'),
     # Text in the virtual monitor's device ID (EDID manufacturer MTT, product 1337 by default).
     [string]$MonitorIdPattern = 'MTT1337',
+    # The physical display that is streamed instead of a virtual one and has to be off when no stream
+    # is running; same value as for Connect-VirtualDisplay.ps1. Default: the one in the saved state.
+    [string]$StreamDisplay,
     # How long to wait for the virtual display to leave the desktop after disabling the driver.
     [int]$DisplayWaitSeconds = 10,
     # How long to keep retrying when Windows denies access to the display configuration
@@ -124,15 +132,35 @@ try {
     Write-VddDisplayList 'Displays before restore:'
 
     $state = Read-VddState -StateDirectory $StateDirectory
+    $streamTarget = ''
+    if ($state -and $state.PSObject.Properties['StreamDisplay'] -and $state.StreamDisplay) {
+        if (-not $StreamDisplay) { $StreamDisplay = [string]$state.StreamDisplay }
+        # The monitor that was streamed, in case the name matches more than one now.
+        if ($StreamDisplay -eq $state.StreamDisplay -and (Get-VddConnectedTargets).ContainsKey([string]$state.StreamTarget)) { $streamTarget = [string]$state.StreamTarget }
+    }
+    if ($StreamDisplay) {
+        if (-not $streamTarget) { $streamTarget = Resolve-VddStreamDisplay -Name $StreamDisplay -MonitorIdPattern $MonitorIdPattern }
+        if ($streamTarget) {
+            Write-VddLog "Stream display '$StreamDisplay', to be left off: $streamTarget"
+        } else {
+            Write-VddLog "Stream display '$StreamDisplay' is not connected" 'WARN'
+        }
+    }
     if (-not $state) {
         Write-VddLog "No saved state in $StateDirectory; nothing to restore" 'WARN'
         if ($DisableDriver) {
             $device = Get-VddDevice -HardwareIds $DeviceHardwareId -FriendlyNames $DeviceFriendlyName
             $problem = Remove-VirtualDisplay -InstanceId $device.InstanceId
-            $applied = Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -AccessWaitSeconds $DesktopAccessWaitSeconds
+            $applied = Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -StreamTarget $streamTarget -AccessWaitSeconds $DesktopAccessWaitSeconds
             Write-VddDisplayList 'Displays after restore:'
             if ($problem) { throw "Could not remove the virtual display: $problem" }
             if (-not $applied) { throw "Could not apply Windows' remembered display layout" }
+        } elseif (Test-VddStreamDisplayLeftOn -StreamTarget $streamTarget -MonitorIdPattern $MonitorIdPattern) {
+            Write-VddLog "The stream display is on; applying Windows' remembered layout without it"
+            [void](Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -StreamTarget $streamTarget -AccessWaitSeconds $DesktopAccessWaitSeconds)
+            $off = Disable-VddStreamDisplay -StreamTarget $streamTarget -MonitorIdPattern $MonitorIdPattern -AccessWaitSeconds $DesktopAccessWaitSeconds
+            Write-VddDisplayList 'Displays after restore:'
+            if (-not $off) { throw 'Could not turn the stream display off' }
         } elseif (@(Get-VddAttachedVirtualDisplays $AdapterName $MonitorIdPattern).Count -gt 0) {
             Write-VddLog 'A virtual display is on the desktop, but without saved state it is left alone; run with -DisableDriver to remove it' 'WARN'
         }
@@ -146,14 +174,24 @@ try {
     # Work out the saved primary monitor now: for older state files this needs the saved adapters,
     # which may disappear once the driver is disabled.
     $savedPrimary = Get-VddSnapshotPrimaryTarget -Snapshot (ConvertFrom-VddSnapshotRecord $state.Layout) -Targets $savedTargets
-    if ($savedPrimary) { Write-VddLog "Saved primary display: $savedPrimary" } else { Write-VddLog 'Saved primary display: unknown' 'WARN' }
+    if ($streamTarget -and $savedPrimary -eq $streamTarget) {
+        Write-VddLog 'The stream display was primary before the stream; another display takes over'
+        $savedPrimary = ''
+    } elseif ($savedPrimary) { Write-VddLog "Saved primary display: $savedPrimary" } else { Write-VddLog 'Saved primary display: unknown' 'WARN' }
 
     # Step 1: put the virtual display's scale back while it is still active. Best effort: the API
     # is undocumented, so a failure is logged and the rest of the restore continues.
     if ($state.PSObject.Properties['Scale'] -and $state.Scale -and $state.Scale.Previous) {
         try {
-            Write-VddLog "Step 1: restoring $($state.Scale.DeviceName) scale to $($state.Scale.Previous)%"
-            [void](Set-VddDpiScale -GdiName $state.Scale.DeviceName -Percent ([int]$state.Scale.Previous))
+            $scaled = [string]$state.Scale.DeviceName
+            if ($streamTarget) {
+                # Windows may have renamed the display since, for example after a restart.
+                $own = Get-VddOwnDisplay -Target $streamTarget
+                if (-not $own) { throw 'the stream display is already off' }
+                $scaled = $own.DeviceName
+            }
+            Write-VddLog "Step 1: restoring $scaled scale to $($state.Scale.Previous)%"
+            [void](Set-VddDpiScale -GdiName $scaled -Percent ([int]$state.Scale.Previous))
         } catch {
             Write-VddLog "Could not restore display scaling: $($_.Exception.Message)" 'WARN'
         }
@@ -166,7 +204,13 @@ try {
     # the physical monitors for the saved layout. This happens even if the device was enabled
     # before the stream: the Virtual Display Driver starts out enabled after installation.
     $removeError = $null
-    if ($KeepDriverEnabled) {
+    # No device is recorded when a physical display was streamed: then there is no virtual display to
+    # remove, and one that is on belongs to the saved layout.
+    $usedDriver = [bool]$state.DeviceInstanceId
+    if (-not $usedDriver) {
+        $KeepDriverEnabled = $true
+        Write-VddLog 'Step 2: not needed, the stream did not use the virtual display'
+    } elseif ($KeepDriverEnabled) {
         Write-VddLog 'Step 2: leaving the driver device enabled (-KeepDriverEnabled)'
     } else {
         if ($state.DeviceWasEnabled) {
@@ -181,7 +225,7 @@ try {
     Write-VddLog 'Step 3: restoring the saved display layout'
     $restored = $false
     try {
-        $restored = Restore-VddSavedLayout -State $state -MonitorIdPattern $MonitorIdPattern -DropVirtual:(-not $KeepDriverEnabled) -AccessWaitSeconds $DesktopAccessWaitSeconds
+        $restored = Restore-VddSavedLayout -State $state -MonitorIdPattern $MonitorIdPattern -StreamTarget $streamTarget -DropVirtual:(-not $KeepDriverEnabled) -AccessWaitSeconds $DesktopAccessWaitSeconds
     } catch {
         Write-VddLog "Layout restore failed: $($_.Exception.Message)" 'WARN'
     }
@@ -193,7 +237,7 @@ try {
         Write-VddLog 'Step 4: not needed'
     } else {
         Write-VddLog 'Step 4: applying the Windows display database layout instead'
-        $databaseApplied = Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -AccessWaitSeconds $DesktopAccessWaitSeconds
+        $databaseApplied = Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -StreamTarget $streamTarget -AccessWaitSeconds $DesktopAccessWaitSeconds
     }
 
     # Last resort if the driver could not be disabled: take the virtual display off the desktop.
@@ -206,10 +250,22 @@ try {
         }
     }
 
+    # Neither layout should have left the stream display on, but make sure.
+    $streamOff = $true
+    if ($streamTarget) {
+        try {
+            $streamOff = Disable-VddStreamDisplay -StreamTarget $streamTarget -MonitorIdPattern $MonitorIdPattern
+        } catch {
+            $streamOff = $false
+            Write-VddLog "Turning the stream display off failed: $($_.Exception.Message)" 'ERROR'
+        }
+    }
+
     # Step 5: check the result. Any problem means a failed restore: exit 1 and keep the state.
     Start-Sleep -Milliseconds 500
     Write-VddDisplayList 'Displays after restore:'
     $failures = @()
+    if (-not $streamOff) { $failures += "the stream display $streamTarget is still on" }
     if ($removeError) { $failures += "the virtual display could not be removed ($removeError)" }
     if (-not $restored -and -not $databaseApplied) { $failures += "neither the saved layout nor Windows' remembered layout could be applied" }
     $attached = @(Get-VddDisplays | Where-Object { $_.Attached })
@@ -232,7 +288,7 @@ try {
     }
     # Not a failure if one is still off: the saved layout is back, and a retry would not go better.
     $unsaved = @()
-    if ($savedTargets.Count -gt 0) { $unsaved = @(Get-VddUnsavedTargets -SavedTargets $savedTargets -MonitorIdPattern $MonitorIdPattern) }
+    if ($savedTargets.Count -gt 0) { $unsaved = @(Get-VddUnsavedTargets -SavedTargets $savedTargets -MonitorIdPattern $MonitorIdPattern -StreamTarget $streamTarget) }
     if ($unsaved.Count -gt 0) {
         $activeNow = @(Get-VddSnapshotTargets -Snapshot ([SunshineVdd.Ccd]::Query($true)))
         foreach ($t in $unsaved) {
@@ -248,6 +304,7 @@ try {
         $activeNow = @(Get-VddSnapshotTargets -Snapshot ([SunshineVdd.Ccd]::Query($true)))
         foreach ($t in @($state.DeactivatedTargets | ForEach-Object { [string]$_ })) {
             if ($MonitorIdPattern -and $t -like "*$MonitorIdPattern*") { continue }
+            if ($streamTarget -and $t -eq $streamTarget) { continue }
             if ($unsaved -contains $t) { continue }
             if ($savedTargets.Count -gt 0 -and $savedTargets -notcontains $t) {
                 Write-VddLog "Monitor turned off for the stream is not in the saved layout; not checking it: $t" 'WARN'

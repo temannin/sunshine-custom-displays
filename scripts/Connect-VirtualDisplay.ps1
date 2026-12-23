@@ -24,6 +24,12 @@
     physical display stays usable. A scaling failure is only logged; it never stops the stream.
     Disconnect-VirtualDisplay.ps1 undoes a successful run, including the previous scale.
 
+    With -StreamDisplay, a physical display such as an HDMI dummy plug is streamed in place of the
+    virtual one. Steps 2 and 3 are replaced by turning that display on, step 4 sets it to the client's
+    mode or the closest one it offers, and Virtual Display Driver is not used. The other steps are the
+    same, and the stream display never counts as one of the physical displays. Pass the same value to
+    Disconnect-VirtualDisplay.ps1, which turns the display off again.
+
     Requires administrator rights (set "elevated": true on the Sunshine prep command).
 
 .EXAMPLE
@@ -59,6 +65,10 @@ param(
     # DELA0A3, its monitor device path, its friendly name, or its \\.\DISPLAYn name; wildcards work.
     # Falls back to the least demanding display when no active display matches.
     [string]$PhysicalDisplayToKeep,
+    # Stream this physical display (e.g. an HDMI dummy plug) instead of a virtual one, and keep it off
+    # when no stream is running: its monitor ID such as IDVED11, its friendly name, or its monitor
+    # device path; wildcards work. "Set-StreamDisplay.ps1 -List" shows the values.
+    [string]$StreamDisplay,
     # Path to vdd_settings.xml. Default: HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH, else C:\VirtualDisplayDriver.
     [string]$VddSettingsPath,
     # Hardware IDs that identify the driver's device in Device Manager.
@@ -69,7 +79,7 @@ param(
     [string[]]$AdapterName = @('Virtual Display Driver', 'IddSampleDriver Device HDR'),
     # Text in the virtual monitor's device ID (EDID manufacturer MTT, product 1337 by default).
     [string]$MonitorIdPattern = 'MTT1337',
-    # How long to wait for the virtual display to appear after enabling the driver.
+    # How long to wait for the virtual display (or -StreamDisplay) to appear after turning it on.
     [int]$DisplayWaitSeconds = 20,
     # Default: %ProgramData%\SunshineVirtualDisplay\state.
     [string]$StateDirectory,
@@ -168,10 +178,10 @@ function Invoke-Rollback {
     param($State)
     Write-VddLog 'Rolling back to the saved display setup' 'WARN'
     # Turn the driver off first (if it was off before), so the layout below is applied to the
-    # physical displays only.
+    # physical displays only. There is no driver device with -StreamDisplay.
     $dropVirtual = $false
     try {
-        if ($State -and -not $State.DeviceWasEnabled) {
+        if ($State -and $State.DeviceInstanceId -and -not $State.DeviceWasEnabled) {
             $dropVirtual = $true
             if (Test-VddDeviceEnabled -InstanceId $State.DeviceInstanceId) {
                 Disable-VddDevice -InstanceId $State.DeviceInstanceId
@@ -182,11 +192,16 @@ function Invoke-Rollback {
     $restored = $false
     try {
         if ($State -and $State.Layout) {
-            $restored = Restore-VddSavedLayout -State $State -MonitorIdPattern $MonitorIdPattern -DropVirtual:$dropVirtual
+            $restored = Restore-VddSavedLayout -State $State -MonitorIdPattern $MonitorIdPattern -StreamTarget $streamTarget -DropVirtual:$dropVirtual
         }
     } catch { Write-VddLog "Layout restore failed: $_" 'ERROR' }
     if (-not $restored) {
-        try { [void](Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern) } catch { Write-VddLog "Database restore failed: $_" 'ERROR' }
+        try { [void](Restore-VddDisplayDatabase -MonitorIdPattern $MonitorIdPattern -StreamTarget $streamTarget) } catch { Write-VddLog "Database restore failed: $_" 'ERROR' }
+    }
+    if ($streamTarget) {
+        try {
+            if (-not (Disable-VddStreamDisplay -StreamTarget $streamTarget -MonitorIdPattern $MonitorIdPattern)) { Write-VddLog 'The stream display is still on' 'ERROR' }
+        } catch { Write-VddLog "Could not turn the stream display off: $_" 'ERROR' }
     }
     Write-VddDisplayList 'Displays after rollback:'
 }
@@ -197,6 +212,7 @@ try { Write-VddSunshineEnvironment } catch { Write-VddLog "Could not log the Sun
 try { Write-VddDesktopAccess } catch { Write-VddLog "Could not check desktop access: $($_.Exception.Message)" 'WARN' }
 
 $state = $null
+$streamTarget = ''
 $changesStarted = $false
 try {
     $w = [int](Read-ClientValue 'SUNSHINE_CLIENT_WIDTH' $Width)
@@ -224,13 +240,25 @@ try {
     # run changes the displays. A new one is started at the end if -DisablePhysicalDisplays is set.
     try { [void](Stop-VddEscapeListener -StateDirectory $StateDirectory) } catch { Write-VddLog "Could not stop the triple-Esc listener: $($_.Exception.Message)" 'WARN' }
 
-    $settingsPath = Resolve-VddSettingsPath -Override $VddSettingsPath
-    Write-VddLog "Driver settings file: $settingsPath"
-    $device = Get-VddDevice -HardwareIds $DeviceHardwareId -FriendlyNames $DeviceFriendlyName
-    Write-VddLog "Driver device: $($device.FriendlyName) [$($device.InstanceId)] status=$($device.Status)"
+    $deviceId = ''
+    $deviceEnabled = $false
+    if ($StreamDisplay) {
+        $streamTarget = Resolve-VddStreamDisplay -Name $StreamDisplay -MonitorIdPattern $MonitorIdPattern
+        if (-not $streamTarget) {
+            throw "No connected monitor matches -StreamDisplay '$StreamDisplay'. Connected monitors:`n$(Format-VddMonitorList @(Get-VddMonitorList -MonitorIdPattern $MonitorIdPattern))"
+        }
+        Write-VddLog "Streaming the physical display '$StreamDisplay' instead of a virtual one: $streamTarget"
+    } else {
+        $settingsPath = Resolve-VddSettingsPath -Override $VddSettingsPath
+        Write-VddLog "Driver settings file: $settingsPath"
+        $device = Get-VddDevice -HardwareIds $DeviceHardwareId -FriendlyNames $DeviceFriendlyName
+        Write-VddLog "Driver device: $($device.FriendlyName) [$($device.InstanceId)] status=$($device.Status)"
+        $deviceId = $device.InstanceId
+        $deviceEnabled = $device.Status -eq 'OK'
+    }
     Write-VddDisplayList 'Displays before changes:'
     $physicalBefore = @{}
-    try { $physicalBefore = Get-VddPhysicalDisplayMap -MonitorIdPattern $MonitorIdPattern } catch { Write-VddLog "Could not list the physical displays: $($_.Exception.Message)" 'WARN' }
+    try { $physicalBefore = Get-VddPhysicalDisplayMap -MonitorIdPattern $MonitorIdPattern -StreamTarget $streamTarget } catch { Write-VddLog "Could not list the physical displays: $($_.Exception.Message)" 'WARN' }
     $keepAllPhysical = -not $DisablePhysicalDisplays -and -not $KeepOnePhysicalDisplay
 
     $state = Read-VddState -StateDirectory $StateDirectory
@@ -238,13 +266,22 @@ try {
         # The previous session's undo did not run. Its snapshot describes the real original
         # layout; taking a new one now could capture the virtual display as primary.
         Write-VddLog "Found saved state from $($state.CreatedAt) (previous undo did not run); keeping it" 'WARN'
+        # That session may have streamed the other kind of display.
+        if ($deviceId -and -not $state.DeviceInstanceId) {
+            $state.DeviceInstanceId = $deviceId
+            $state.DeviceWasEnabled = $deviceEnabled
+        }
+        $savedTarget = ''
+        if ($state.PSObject.Properties['StreamTarget']) { $savedTarget = [string]$state.StreamTarget }
+        # A scale saved for another display must not be put back on this one.
+        if ($savedTarget -ne $streamTarget) { $state | Add-Member -NotePropertyName Scale -NotePropertyValue $null -Force }
     } else {
         $snapshot = [SunshineVdd.Ccd]::Query($true)
         $state = [pscustomobject][ordered]@{
             Version          = 1
             CreatedAt        = (Get-Date).ToString('o')
-            DeviceInstanceId = $device.InstanceId
-            DeviceWasEnabled = ($device.Status -eq 'OK')
+            DeviceInstanceId = $deviceId
+            DeviceWasEnabled = $deviceEnabled
             Layout           = (ConvertTo-VddSnapshotRecord $snapshot)
             # Monitor device paths of the saved paths, so the layout can be matched to the
             # monitors again after adapter IDs change (driver restart, reboot).
@@ -252,40 +289,54 @@ try {
             Displays         = @(Get-VddDisplays | Where-Object { $_.Attached } | ForEach-Object { Format-VddDisplay $_ })
             Applied          = $false
         }
-        Write-VddState -StateDirectory $StateDirectory -State $state
         Write-VddLog "Saved display layout ($($snapshot.PathCount) active paths) and driver state to $StateDirectory"
     }
+    # Tells every kind of undo, such as triple-Esc or a manual one, which display to turn off.
+    $state | Add-Member -NotePropertyName StreamDisplay -NotePropertyValue $StreamDisplay -Force
+    $state | Add-Member -NotePropertyName StreamTarget -NotePropertyValue $streamTarget -Force
+    Write-VddState -StateDirectory $StateDirectory -State $state
 
     $changesStarted = $true
-    $settingsChanged = Set-VddModeAvailable -Path $settingsPath -Width $w -Height $h -RefreshRate $fps
-    if (-not (Test-VddDeviceEnabled -InstanceId $device.InstanceId)) {
-        Enable-VddDevice -InstanceId $device.InstanceId
-    } elseif ($settingsChanged) {
-        # The driver reads vdd_settings.xml when it starts, so restart it to pick up the new mode.
-        Write-VddLog 'Restarting the driver so it reads the new mode'
-        Disable-VddDevice -InstanceId $device.InstanceId
-        Start-Sleep -Seconds 2
-        Enable-VddDevice -InstanceId $device.InstanceId
-    }
+    if ($streamTarget) {
+        # From here on $vdd is the stream display, which is treated like the virtual one.
+        $vdd = Enable-VddStreamDisplay -StreamTarget $streamTarget -TimeoutSeconds $DisplayWaitSeconds -AccessWaitSeconds 5
+        Write-VddLog ('Stream display: ' + (Format-VddDisplay $vdd))
+        Set-VddClosestMode -GdiName $vdd.DeviceName -Width $w -Height $h -RefreshRate $hz
+        # The mode it got is the one to expect and to scale for.
+        $now = @(Get-VddDisplays | Where-Object { $_.DeviceName -eq $vdd.DeviceName })[0]
+        $w = $now.Width
+        $h = $now.Height
+    } else {
+        $settingsChanged = Set-VddModeAvailable -Path $settingsPath -Width $w -Height $h -RefreshRate $fps
+        if (-not (Test-VddDeviceEnabled -InstanceId $device.InstanceId)) {
+            Enable-VddDevice -InstanceId $device.InstanceId
+        } elseif ($settingsChanged) {
+            # The driver reads vdd_settings.xml when it starts, so restart it to pick up the new mode.
+            Write-VddLog 'Restarting the driver so it reads the new mode'
+            Disable-VddDevice -InstanceId $device.InstanceId
+            Start-Sleep -Seconds 2
+            Enable-VddDevice -InstanceId $device.InstanceId
+        }
 
-    $vdd = Wait-VirtualDisplay -TimeoutSeconds $DisplayWaitSeconds
-    Write-VddLog ('Virtual display: ' + (Format-VddDisplay $vdd))
-    # What Windows did by itself when the virtual display appeared: it applies the layout its
-    # display database remembers for this set of monitors.
-    Write-VddDisplayList 'Displays after the virtual display appeared:'
-    try { Write-VddDatabaseLayout } catch { Write-VddLog "Could not read the Windows display database layout: $($_.Exception.Message)" 'WARN' }
+        $vdd = Wait-VirtualDisplay -TimeoutSeconds $DisplayWaitSeconds
+        Write-VddLog ('Virtual display: ' + (Format-VddDisplay $vdd))
+        # What Windows did by itself when the virtual display appeared: it applies the layout its
+        # display database remembers for this set of monitors.
+        Write-VddDisplayList 'Displays after the virtual display appeared:'
+        try { Write-VddDatabaseLayout } catch { Write-VddLog "Could not read the Windows display database layout: $($_.Exception.Message)" 'WARN' }
 
-    $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, $hz, $true)
-    if ($r -ne 0) {
-        Write-VddLog ("Mode ${w}x${h}@${hz} rejected ({0}). Modes offered: {1}" -f (Get-VddDispChangeText $r), (([SunshineVdd.Gdi]::GetModes($vdd.DeviceName)) -join ', ')) 'WARN'
-        $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, 0, $true)
-        if ($r -ne 0) { throw "The virtual display does not offer ${w}x${h} ($(Get-VddDispChangeText $r))" }
-        Write-VddLog "Falling back to ${w}x${h} at the driver's default refresh rate" 'WARN'
-        $hz = 0
+        $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, $hz, $true)
+        if ($r -ne 0) {
+            Write-VddLog ("Mode ${w}x${h}@${hz} rejected ({0}). Modes offered: {1}" -f (Get-VddDispChangeText $r), (([SunshineVdd.Gdi]::GetModes($vdd.DeviceName)) -join ', ')) 'WARN'
+            $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, 0, $true)
+            if ($r -ne 0) { throw "The virtual display does not offer ${w}x${h} ($(Get-VddDispChangeText $r))" }
+            Write-VddLog "Falling back to ${w}x${h} at the driver's default refresh rate" 'WARN'
+            $hz = 0
+        }
+        $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, $hz, $false)
+        if ($r -ne 0) { throw "Setting ${w}x${h}@${hz} on $($vdd.DeviceName) failed ($(Get-VddDispChangeText $r))" }
+        Write-VddLog "Set $($vdd.DeviceName) to ${w}x${h}@${hz}"
     }
-    $r = [SunshineVdd.Gdi]::SetMode($vdd.DeviceName, $w, $h, $hz, $false)
-    if ($r -ne 0) { throw "Setting ${w}x${h}@${hz} on $($vdd.DeviceName) failed ($(Get-VddDispChangeText $r))" }
-    Write-VddLog "Set $($vdd.DeviceName) to ${w}x${h}@${hz}"
 
     # Without options every physical display that was on before connect stays on. Windows may
     # have turned some off when the virtual display appeared (a layout remembered from an earlier
@@ -294,7 +345,7 @@ try {
     $expectedPhysical = @()
     if ($keepAllPhysical) {
         try {
-            $match = Get-VddSavedLayoutMatch -State $state -MonitorIdPattern $MonitorIdPattern -DropVirtual
+            $match = Get-VddSavedLayoutMatch -State $state -MonitorIdPattern $MonitorIdPattern -StreamTarget $streamTarget -DropVirtual
             $expectedPhysical = @($match.Targets | Select-Object -Unique)
             $physicalNow = Get-VddPhysicalDisplayMap -VirtualGdiName $vdd.DeviceName -MonitorIdPattern $MonitorIdPattern
             $offNow = @()
@@ -357,7 +408,7 @@ try {
         throw "Verification failed: $($vdd.DeviceName) is not the attached primary display"
     }
     if ($final.Width -ne $w -or $final.Height -ne $h) {
-        Write-VddLog "Virtual display reports $($final.Width)x$($final.Height), expected ${w}x${h}" 'WARN'
+        Write-VddLog "The streamed display reports $($final.Width)x$($final.Height), expected ${w}x${h}" 'WARN'
     }
     if ($keptPhysical -and -not (@(Get-VddDisplays | Where-Object { $_.Attached -and $_.DeviceName -eq $keptPhysical.GdiName }).Count)) {
         Write-VddLog "The kept physical display $($keptPhysical.MonitorId) ($($keptPhysical.GdiName)) is not on the desktop" 'WARN'
