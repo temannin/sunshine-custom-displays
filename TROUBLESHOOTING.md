@@ -36,15 +36,38 @@ you can reach the host from another device. To recover:
 - **Dummy plug not found:** the log lists the connected monitors after
   `No connected monitor matches -StreamDisplay`. Rerun the installer and pick the plug from its list.
 - **Dummy plug has the wrong mode:** look for `Modes \\.\DISPLAY` in the log. It lists every mode the plug
-  offers, followed by the one that was set.
+  offers, followed by the one that was set. If the client's resolution is missing,
+  [add it](#black-bars-with-a-dummy-plug).
 - **Dummy plug on without a stream:** quit the running app. If it stays on, rerun the installer and keep
   the plug as the display to stream.
 - **Layout not restored:** look for `===== Disconnect-VirtualDisplay start =====` in the log. On
   `ERROR_ACCESS_DENIED`, unlock the host or dismiss UAC, then follow [Recovery](#recovery-if-the-screens-stay-dark).
 
+## Black bars with a dummy plug
+
+If the plug doesn't offer the client's resolution, the stream uses the closest one and has black bars.
+The log then says `does not offer` and names the resolution to add. With an AMD graphics card:
+
+1. With no stream running, turn the plug on from an elevated PowerShell window at the host (use your
+   `-StreamDisplay` value):
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramData\SunshineVirtualDisplay\Set-StreamDisplay.ps1" -On -Name IDVED11
+   ```
+
+2. In AMD Software, search for **Custom** and open **Custom Resolution**. Choose the plug, then
+   **Create New**. Enter the resolution and refresh rate from the log, with the timing standard
+   **CVT - Reduced Blanking**. The screen may go black briefly.
+3. Run the command from step 1 again with `-Off` instead of `-On`, then start the stream.
+
+This worked for an iPad (2360x1640 at 60 Hz) with an RX 9070 XT and an AOC plug. Whether the resolution
+survives a restart, and how this works with other graphics cards, is untested. Each client resolution
+needs its own entry.
+
 ## Dummy plug checklist
 
-`-StreamDisplay` has only been tested against simulated displays. Try these on the host, with
+Apart from [that stream](#black-bars-with-a-dummy-plug), `-StreamDisplay` has only been tested
+against simulated displays. Try these on the host, with
 **Settings > System > Display** open:
 
 1. After installing with the plug picked as the display to stream, the dummy plug is off, and it is still off after a restart.

@@ -4,7 +4,7 @@ Sunshine prep commands for Windows that give each Moonlight session its own virt
 client's resolution and refresh rate, then restore the host's monitor layout when the session ends.
 An HDMI dummy plug can [take the place of the virtual monitor](#streaming-to-a-dummy-plug).
 
-> Not yet tested on real hardware. If something breaks, attach the [log](TROUBLESHOOTING.md#common-problems) to an issue.
+> Barely tested on real hardware ([one dummy plug stream](TROUBLESHOOTING.md#black-bars-with-a-dummy-plug)). If something breaks, attach the [log](TROUBLESHOOTING.md#common-problems) to an issue.
 
 ## Prerequisites
 
@@ -47,8 +47,9 @@ Pick the plug when the installer asks what to stream. Run it at the host, not th
   connected, it stays on, because Windows needs one.
 - **Mode:** the display gets the client's resolution and refresh rate, or the closest mode it offers.
   The resolution comes first: with a plug limited to 2560x1440 at 60 Hz, a 3440x1440 client at 120 Hz gets
-  that mode, with black bars. The log names the mode. To choose another, add `-Width`, `-Height`, or
-  `-RefreshRate` to the do command.
+  that mode, with black bars. The log names the mode and the resolution to
+  [add to the plug](TROUBLESHOOTING.md#black-bars-with-a-dummy-plug) for an exact fit.
+  To choose another, add `-Width`, `-Height`, or `-RefreshRate` to the do command.
 - **Going back:** run the installer again and pick the virtual display, or uninstall. Either turns the
   display on again as an ordinary monitor.
 
