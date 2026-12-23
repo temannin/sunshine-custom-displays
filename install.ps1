@@ -60,6 +60,8 @@ function Invoke-SunshineVddInstaller {
     $scriptFiles = @('SunshineVdd.psm1', 'Connect-VirtualDisplay.ps1', 'Disconnect-VirtualDisplay.ps1', 'Watch-EscapeRecovery.ps1', 'Set-StreamDisplay.ps1')
     $settingsFiles = @('scaling.json', 'mods.json')
     $rawBase = "https://raw.githubusercontent.com/$($Options.Repository)/$($Options.Ref)"
+    # Connect and undo keep their state here, whatever the install directory is.
+    $stateDirectory = Join-Path $env:ProgramData 'SunshineVirtualDisplay\state'
 
     function Write-Step([string]$Message) { Write-Host "==> $Message" -ForegroundColor Cyan }
     function Write-Note([string]$Message) { Write-Host "    $Message" }
@@ -478,6 +480,11 @@ function Invoke-SunshineVddInstaller {
 
     # Runs a mod's own install.ps1 as a script block, like its one-line command does.
     function Invoke-ModInstaller($Mod, [bool]$Remove) {
+        $module = Join-Path $Options.InstallDirectory 'SunshineVdd.psm1'
+        if (-not $Remove -and -not ((Test-Path -LiteralPath $module) -and [IO.File]::ReadAllText($module) -match 'function Invoke-VddMods\b')) {
+            Write-Problem "The installed scripts cannot run mods. Choose 'Change settings or update' first, then add $($Mod.title)"
+            return
+        }
         $parameters = @{
             Uninstall          = $Remove
             InstallDirectory   = $Options.InstallDirectory
@@ -520,13 +527,13 @@ function Invoke-SunshineVddInstaller {
 
                 $mod = $mods[$picked]
                 $actions = @('Add it')
-                if ($states[$picked] -eq 'on') { $actions = @('Remove it') }
+                if ($states[$picked] -eq 'on') { $actions = @('Remove it', 'Reinstall it') }
                 if ($states[$picked] -eq 'off') { $actions = @('Turn it on', 'Remove it') }
                 $actions += 'Go back'
                 $default = 0
                 Write-Host ''
                 Write-Host "About this mod: https://github.com/$($Options.Repository)/blob/$($Options.Ref)/mods/$($mod.folder)/README.md"
-                if (Test-Path -LiteralPath (Join-Path $Options.InstallDirectory "state\mods\$($mod.name).json")) {
+                if (Test-Path -LiteralPath (Join-Path $stateDirectory "mods\$($mod.name).json")) {
                     Write-Problem 'A stream is still using this mod. Quit App in Moonlight first, or what the mod changed may not be put back'
                     $default = $actions.Count - 1
                 }
@@ -551,7 +558,7 @@ function Invoke-SunshineVddInstaller {
     function Update-StreamDisplay([string]$Previous, [bool]$Restarted) {
         $new = $Options.StreamDisplay
         if (-not $Previous -and -not $new) { return }
-        if (Test-Path -LiteralPath (Join-Path $Options.InstallDirectory 'state\state.json')) {
+        if (Test-Path -LiteralPath (Join-Path $stateDirectory 'state.json')) {
             if (-not $Restarted) {
                 Write-Problem 'A stream session is still recorded, so the displays are left alone. Quit App in Moonlight, then run this command again'
                 # The next run can't know this name any more: it is gone from sunshine.conf.
@@ -624,7 +631,7 @@ function Invoke-SunshineVddInstaller {
 
     if ($Options.Uninstall) {
         $disconnect = Join-Path $Options.InstallDirectory 'Disconnect-VirtualDisplay.ps1'
-        if ((Test-Path -LiteralPath (Join-Path $Options.InstallDirectory 'state\state.json')) -and (Test-Path -LiteralPath $disconnect)) {
+        if ((Test-Path -LiteralPath (Join-Path $stateDirectory 'state.json')) -and (Test-Path -LiteralPath $disconnect)) {
             Write-Step 'A virtual display session is still recorded; restoring the normal display layout first'
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $disconnect
         }
@@ -635,8 +642,7 @@ function Invoke-SunshineVddInstaller {
             $p = Join-Path $Options.InstallDirectory $f
             if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
         }
-        $state = Join-Path $Options.InstallDirectory 'state'
-        if (Test-Path -LiteralPath $state) { Remove-Item -LiteralPath $state -Recurse -Force }
+        if (Test-Path -LiteralPath $stateDirectory) { Remove-Item -LiteralPath $stateDirectory -Recurse -Force }
         Write-Step "Uninstalled. Logs, scaling.json, mods.json and your own mods are kept in $($Options.InstallDirectory)"
         Write-Note 'Modes added to vdd_settings.xml are left in place (a .sunshine-backup copy of the original sits next to it).'
         return
