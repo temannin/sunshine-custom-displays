@@ -9,7 +9,8 @@ $repo = Split-Path -Parent $PSScriptRoot
 $root = Join-Path ([IO.Path]::GetTempPath()) ('vdd-install-' + [guid]::NewGuid().ToString('N'))
 $install = Join-Path $root 'install'
 $conf = Join-Path $root 'sunshine.conf'
-$stateFile = Join-Path (Join-Path $install 'state') 'state.json'
+$stateDirectory = Join-Path $root 'SunshineVirtualDisplay\state'
+$stateFile = Join-Path $stateDirectory 'state.json'
 
 $script:failed = 0
 function Assert-Equal($Expected, $Actual, [string]$What) {
@@ -295,13 +296,32 @@ try {
     Assert-Equal $true ($script:output -like '*`[off`]*1. Turn it on*2. Remove it*`[on`]*') 'a mod that is off can be turned on or removed'
     Assert-Equal $true (Get-Mods).'runelite-stretched-mode'.enabled 'turning it on works'
 
-    $modState = Join-Path $install 'state\mods\runelite-stretched-mode.json'
+    $modState = Join-Path $stateDirectory 'mods\runelite-stretched-mode.json'
     New-Item -ItemType Directory -Path (Split-Path -Parent $modState) -Force | Out-Null
     [IO.File]::WriteAllText($modState, '{}')
     [void](Ask '3', '1')
     Assert-Equal $true ($script:output -like '*WARNING: A stream is still using this mod*') 'a mod in use is reported'
     Assert-Equal $true (Test-Path -LiteralPath $modFile) 'and Enter does not remove it'
     Remove-Item -LiteralPath $modState
+
+    [IO.File]::WriteAllText($modFile, '# partly added')
+    [IO.File]::WriteAllText($appsJson, '{"apps":[{"name":"Desktop"}]}')
+    [void](Ask '3', '1', '2')
+    Assert-Equal $true ($script:output -like '*`[on`]*1. Remove it*2. Reinstall it*') 'a mod that is on can be removed or reinstalled'
+    Assert-Equal 'Desktop,RuneLite' (Get-AppNames) 'reinstalling adds what a partly failed add left out'
+    Assert-Equal $false ([IO.File]::ReadAllText($modFile) -eq '# partly added') 'and updates its script'
+
+    $module = Join-Path $install 'SunshineVdd.psm1'
+    $moduleText = [IO.File]::ReadAllText($module)
+    [IO.File]::WriteAllText($module, '# from before mods')
+    Remove-Item -LiteralPath $modFile
+    $global:downloads = @()
+    [void](Ask '3', '1', '1')
+    Assert-Equal $true ($script:output -like "*WARNING: The installed scripts cannot run mods. Choose 'Change settings or update' first*") 'scripts without mod support are reported'
+    Assert-Equal $false (Test-Path -LiteralPath $modFile) 'and no mod is added'
+    Assert-Equal 0 @($global:downloads | Where-Object { $_ -like '*/install.ps1' }).Count 'without running its installer'
+    [IO.File]::WriteAllText($module, $moduleText)
+    [void](Ask '3', '1', '1')
 
     $global:downloads = @()
     [void](Ask '3', '1', '1' @{ Repository = 'someone/fork'; Ref = 'v2' })

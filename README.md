@@ -97,7 +97,7 @@ Scaling on the virtual display, or on the dummy plug for the mode it got, follow
 
 Mods are optional scripts that run when a session starts and ends. All are off by default. The
 [installer](#quickstart) lists them after the setup, and under **Add or remove mods** when you run it
-again. Pick one to set it up, turn it on, or remove it. The list has only mods reviewed and merged
+again. Pick one to set it up, turn it on, reinstall it, or remove it. The list has only mods reviewed and merged
 into this repository; to offer yours, [open a pull request](AGENTS.md#adding-a-mod-to-the-catalog).
 
 Each mod also has its own one-line installer in `mods/<name>/`. A mod with an `apps` list
