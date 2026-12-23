@@ -1,0 +1,48 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows (${{ matrix.shell }})
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # powershell is Windows PowerShell 5.1, which Sunshine's prep commands use.
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The tests use simulated displays and temporary files; nothing here installs or connects anything.
+      - name: Run tests/*.Tests.ps1
+        shell: ${{ matrix.shell }}
+        run: |
+          $PSVersionTable | Out-String | Write-Host
+          $edition = if ('${{ matrix.shell }}' -eq 'powershell') { 'Desktop' } else { 'Core' }
+          if ($PSVersionTable.PSEdition -ne $edition) { throw "Expected PowerShell edition $edition" }
+          $tests = @(Get-ChildItem -Path tests -Filter *.Tests.ps1 -File | Sort-Object Name)
+          if (-not $tests) { throw 'No tests found' }
+          $failed = @()
+          foreach ($test in $tests) {
+            # Each file needs its own process, because types loaded with Add-Type can't be unloaded.
+            Write-Host "::group::$($test.Name)"
+            & '${{ matrix.shell }}' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test.FullName
+            $code = $LASTEXITCODE
+            Write-Host '::endgroup::'
+            if ($code -ne 0) {
+              $failed += $test.Name
+              Write-Host "::error::$($test.Name) failed (exit code $code)"
+            }
+          }
+          if ($failed) { exit 1 }
+          Write-Host "All $($tests.Count) test files passed"
+          exit 0
