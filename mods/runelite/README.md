@@ -6,13 +6,14 @@ display scripts from the [main install command](../../README.md#quickstart).
 
 ## Install
 
-Run in PowerShell on the host. Approve the one Windows prompt.
+Pick it under **Add or remove mods** in the [main installer](../../README.md#mods), or run this in
+PowerShell on the host. Approve the one Windows prompt.
 
 ```powershell
 irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/mods/runelite/install.ps1 | iex
 ```
 
-This one command:
+Either way, its installer:
 
 - downloads the mod script to `C:\ProgramData\SunshineVirtualDisplay\mods`,
 - turns the mod on in `mods.json` (only its `enabled` flag; the rest of your settings are kept),

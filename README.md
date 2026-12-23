@@ -23,7 +23,8 @@ irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/ins
 
 It asks what you want: a virtual display or a connected monitor such as a dummy plug to stream, and
 whether the other monitors stay on, all turn off, or one stays on. Press Enter to take the default.
-Run it again to change the settings, update, or uninstall (quit the running app first).
+Run it again to change the settings, add or remove [mods](#mods), update, or uninstall (quit the
+running app first).
 
 That's the whole setup. The installer adds a global prep command to Sunshine and restarts it, so
 there is nothing to configure in Sunshine and no new app to add. Open Moonlight on the client and
@@ -95,8 +96,12 @@ Scaling on the virtual display, or on the dummy plug for the mode it got, follow
 
 ## Mods
 
-Mods are optional scripts that run when a session starts and ends. All are off by default, and each
-has its own one-line installer in `mods/<name>/` that sets everything up. A mod with an `apps` list
+Mods are optional scripts that run when a session starts and ends. All are off by default. The
+[installer](#quickstart) lists them after the setup, and under **Add or remove mods** when you run it
+again. Pick one to set it up, turn it on, or remove it. The list has only mods reviewed and merged
+into this repository; to offer yours, [open a pull request](AGENTS.md#adding-a-mod-to-the-catalog).
+
+Each mod also has its own one-line installer in `mods/<name>/`. A mod with an `apps` list
 runs only when you launch one of those apps from Moonlight, using the names shown there. Leave the
 list empty to run it for every app. Settings live in `C:\ProgramData\SunshineVirtualDisplay\mods.json`
 (kept across updates; edit it as administrator).

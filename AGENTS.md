@@ -14,6 +14,7 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 | [scripts/scaling.json](scripts/scaling.json) | Default scaling rules. The installer copies the file only if it is missing. |
 | [scripts/mods.json](scripts/mods.json) | Default mod settings, every mod off. The installer copies the file only if it is missing. |
 | [mods/](mods) | Optional mods, one folder each: the mod script, its one-line `install.ps1`, and a README. |
+| [mods/catalog.json](mods/catalog.json) | The mods that the main installer lists and can add or remove. |
 
 ## Compatibility
 
@@ -136,9 +137,27 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 - `runelite-stretched-mode` sets `runelite.stretchedmodeplugin` in
   `%USERPROFILE%\.runelite\profiles2\<name>-<id>.properties`. It holds RuneLite's own `.lck` file
   lock while writing, because RuneLite may be saving on exit during undo.
+- At an interactive console, `install.ps1` downloads `mods/catalog.json` from its own `-Repository` and
+  `-Ref` (`Read-Mods`), and runs the chosen mod's `install.ps1` from there as a script block, with
+  `-Uninstall` to remove it. A mod is installed when `mods\<name>.ps1` exists in the install directory,
+  and on when `mods.json` also enables it. Mods run elevated, so never list or accept one from another
+  repository. A catalog that can't be read only skips the mods section.
 - Run `tests/Mods.Tests.ps1` in Windows PowerShell 5.1 to test mods against temporary files.
 - Run `tests/RuneLiteInstaller.Tests.ps1` in Windows PowerShell 5.1 to test the RuneLite installer's
   `apps.json` and `mods.json` edits. It loads functions out of `mods/runelite/install.ps1` by name.
+
+### Adding a mod to the catalog
+
+Open a pull request that:
+
+1. Adds `mods/<folder>/` with `<name>.ps1`, `README.md`, and `install.ps1`. `mods/runelite/` is the example.
+2. Lets `install.ps1` add and, with `-Uninstall`, remove everything the mod needs. It has to take
+   `-InstallDirectory`, `-SunshineConfigPath`, `-ServiceName`, `-NoServiceRestart`, `-Ref`, and
+   `-Repository`, and must not use `exit`, which would close the main installer.
+3. Adds an entry to `mods/catalog.json`: `name` (the script's name and its key in `mods.json`), `folder`,
+   `title`, and a `description` of at most 100 characters.
+
+The main installer needs no change. `tests/ModCatalog.Tests.ps1` checks these rules.
 
 ## Installer parameters
 
