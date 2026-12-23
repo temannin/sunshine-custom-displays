@@ -4,7 +4,7 @@ Sunshine prep commands for Windows that give each Moonlight session its own virt
 client's resolution and refresh rate, then restore the host's monitor layout when the session ends.
 An HDMI dummy plug can [take the place of the virtual monitor](#streaming-to-a-dummy-plug).
 
-> Not yet tested on real hardware. If something breaks, attach the [log](TROUBLESHOOTING.md#common-problems) to an issue.
+> Barely tested on real hardware ([one dummy plug stream](TROUBLESHOOTING.md#black-bars-with-a-dummy-plug)). If something breaks, attach the [log](TROUBLESHOOTING.md#common-problems) to an issue.
 
 ## Prerequisites
 
