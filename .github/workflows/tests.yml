@@ -18,13 +18,15 @@ jobs:
       matrix:
         # powershell is Windows PowerShell 5.1, which Sunshine's prep commands use.
         shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # The tests use simulated displays and temporary files; nothing here installs or connects anything.
       - name: Run tests/*.Tests.ps1
-        shell: ${{ matrix.shell }}
         run: |
           $PSVersionTable | Out-String | Write-Host
           $edition = if ('${{ matrix.shell }}' -eq 'powershell') { 'Desktop' } else { 'Core' }
