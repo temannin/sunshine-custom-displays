@@ -1,5 +1,5 @@
 # SunshineVdd.psm1
-# Shared helpers for Connect-VirtualDisplay.ps1 and Disconnect-VirtualDisplay.ps1.
+# Shared helpers for Connect-VirtualDisplay.ps1, Disconnect-VirtualDisplay.ps1 and Set-StreamDisplay.ps1.
 #
 # Uses only built-in Windows APIs:
 #   - user32 EnumDisplayDevices / EnumDisplaySettingsEx / ChangeDisplaySettingsEx (mode, primary)
@@ -1080,13 +1080,15 @@ function Get-VddPrimaryTarget {
 # the virtual display driver to add a mode) and after a reboot, which makes the raw snapshot fail
 # with ERROR_INVALID_PARAMETER. So each saved path is matched to a connected monitor by its device
 # path, and its current adapter and target are looked up. Saved paths whose monitor is gone are
-# left out, and so are the virtual display's paths when $DropVirtual is set. Returns the saved
+# left out, and so are the virtual display's paths when $DropVirtual is set and the path of the
+# stream display $StreamTarget (a device path, see Resolve-VddStreamDisplay). Returns the saved
 # snapshot (Saved) with, for each matched path, its index, current adapter LUID and target ID, and
 # monitor device path (Indices, Luids, TargetIds, Targets), ready for Ccd.Remap.
 function Get-VddSavedLayoutMatch {
     param(
         [Parameter(Mandatory)]$State,
         [string]$MonitorIdPattern,
+        [string]$StreamTarget,
         [switch]$DropVirtual
     )
     $saved = ConvertFrom-VddSnapshotRecord $State.Layout
@@ -1109,6 +1111,10 @@ function Get-VddSavedLayoutMatch {
         }
         if ($DropVirtual -and $MonitorIdPattern -and ($device -like "*$MonitorIdPattern*")) {
             Write-VddLog "Saved path ${i} ($device) is the virtual display; leaving it out"
+            continue
+        }
+        if ($StreamTarget -and $device -eq $StreamTarget) {
+            Write-VddLog "Saved path ${i} ($device) is the stream display; leaving it out"
             continue
         }
         if (-not $connected.ContainsKey($device)) {
@@ -1135,11 +1141,13 @@ function Get-VddSavedLayoutMatch {
 }
 
 # Device paths of the physical monitors that are connected now but not among $SavedTargets: connected
-# during the stream, or connected but switched off when the layout was saved.
+# during the stream, or connected but switched off when the layout was saved. The stream display
+# $StreamTarget doesn't count as one.
 function Get-VddUnsavedTargets {
-    param([string[]]$SavedTargets = @(), [string]$MonitorIdPattern)
+    param([string[]]$SavedTargets = @(), [string]$MonitorIdPattern, [string]$StreamTarget)
     return @((Get-VddConnectedTargets).Keys | Where-Object {
-            $SavedTargets -notcontains $_ -and -not ($MonitorIdPattern -and $_ -like "*$MonitorIdPattern*")
+            $SavedTargets -notcontains $_ -and -not ($MonitorIdPattern -and $_ -like "*$MonitorIdPattern*") -and
+            -not ($StreamTarget -and $_ -eq $StreamTarget)
         } | Sort-Object)
 }
 
@@ -1192,20 +1200,22 @@ function Add-VddUnsavedTargets {
 
 # Applies $Layout, whose monitors are $LayoutTargets (device paths), and records it in the Windows
 # display database. SetDisplayConfig switches off every monitor it is not given, so every other
-# connected physical monitor is added (see Get-VddUnsavedTargets). If that doesn't work, $Layout is
-# applied without them. Returns the last Win32 error code.
+# connected physical monitor is added (see Get-VddUnsavedTargets), but not the stream display
+# $StreamTarget. If that doesn't work, $Layout is applied without them. Returns the last Win32 error
+# code.
 function Set-VddFullLayout {
     param(
         [Parameter(Mandatory)][string]$What,
         [Parameter(Mandatory)]$Layout,
         [string[]]$LayoutTargets = @(),
         [string]$MonitorIdPattern,
+        [string]$StreamTarget,
         [int]$AccessWaitSeconds = 0
     )
     $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor
     [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
     $r = -1
-    $unsaved = @(Get-VddUnsavedTargets -SavedTargets $LayoutTargets -MonitorIdPattern $MonitorIdPattern)
+    $unsaved = @(Get-VddUnsavedTargets -SavedTargets $LayoutTargets -MonitorIdPattern $MonitorIdPattern -StreamTarget $StreamTarget)
     if ($unsaved.Count -gt 0) {
         try {
             $primary = Get-VddSnapshotPrimaryTarget -Snapshot $Layout -Targets $LayoutTargets
@@ -1233,16 +1243,17 @@ function Set-VddFullLayout {
 
 # Applies the layout saved in $State to the monitors that are connected now (see
 # Get-VddSavedLayoutMatch) and turns on every other connected physical monitor (see
-# Set-VddFullLayout). This is the layout from before the stream, so it is safe to remember. Returns
-# $true when the layout was applied.
+# Set-VddFullLayout), except the stream display $StreamTarget, which goes off. This is the layout
+# from before the stream, so it is safe to remember. Returns $true when the layout was applied.
 function Restore-VddSavedLayout {
     param(
         [Parameter(Mandatory)]$State,
         [string]$MonitorIdPattern,
+        [string]$StreamTarget,
         [switch]$DropVirtual,
         [int]$AccessWaitSeconds = 0
     )
-    $match = Get-VddSavedLayoutMatch -State $State -MonitorIdPattern $MonitorIdPattern -DropVirtual:$DropVirtual
+    $match = Get-VddSavedLayoutMatch -State $State -MonitorIdPattern $MonitorIdPattern -StreamTarget $StreamTarget -DropVirtual:$DropVirtual
     $saved = $match.Saved
     $indices = $match.Indices
     if ($indices.Count -eq 0) {
@@ -1250,7 +1261,9 @@ function Restore-VddSavedLayout {
         return $false
     }
     $layout = [SunshineVdd.Ccd]::Remap($saved, $match.Indices, $match.Luids, $match.TargetIds)
-    $r = Set-VddFullLayout -What 'saved layout' -Layout $layout -LayoutTargets $match.Targets -MonitorIdPattern $MonitorIdPattern -AccessWaitSeconds $AccessWaitSeconds
+    # Without the stream display the saved layout may have lost its primary display.
+    if ($StreamTarget) { Set-VddLayoutOrigin -Layout $layout }
+    $r = Set-VddFullLayout -What 'saved layout' -Layout $layout -LayoutTargets $match.Targets -MonitorIdPattern $MonitorIdPattern -StreamTarget $StreamTarget -AccessWaitSeconds $AccessWaitSeconds
     if ($r -ne 0) {
         Write-VddLog "SetDisplayConfig(saved layout, $($indices.Count) paths) failed: $(Get-VddWin32ErrorText $r)" 'WARN'
         return $false
@@ -1261,9 +1274,10 @@ function Restore-VddSavedLayout {
 
 # Asks Windows to apply the last layout it remembers for the displays that are connected now,
 # falling back to extending the desktop over all of them. Then turns on every connected physical
-# monitor that layout leaves off. Returns $true when a layout was applied, even if one is still off.
+# monitor that layout leaves off, and turns off the stream display $StreamTarget. Returns $true when a
+# layout was applied, even if a monitor is still off.
 function Restore-VddDisplayDatabase {
-    param([string]$MonitorIdPattern, [int]$AccessWaitSeconds = 0)
+    param([string]$MonitorIdPattern, [string]$StreamTarget, [int]$AccessWaitSeconds = 0)
     $database = { [SunshineVdd.Ccd]::ApplyTopology([SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_DATABASE_CURRENT) }
     $r = Invoke-VddSetDisplayConfig -What 'database current' -Call $database -AccessWaitSeconds $AccessWaitSeconds
     if ($r -ne 0) {
@@ -1279,8 +1293,13 @@ function Restore-VddDisplayDatabase {
     try {
         $layout = [SunshineVdd.Ccd]::Query($true)
         $targets = @(Get-VddSnapshotTargets -Snapshot $layout)
-        if (@(Get-VddUnsavedTargets -SavedTargets $targets -MonitorIdPattern $MonitorIdPattern).Count -gt 0) {
-            $r = Set-VddFullLayout -What 'Windows layout' -Layout $layout -LayoutTargets $targets -MonitorIdPattern $MonitorIdPattern -AccessWaitSeconds $AccessWaitSeconds
+        $dropStream = Test-VddStreamDisplayLeftOn -StreamTarget $StreamTarget -MonitorIdPattern $MonitorIdPattern
+        if ($dropStream) {
+            $layout = Get-VddLayoutWithout -Snapshot $layout -Target $StreamTarget
+            $targets = @(Get-VddSnapshotTargets -Snapshot $layout)
+        }
+        if ($dropStream -or @(Get-VddUnsavedTargets -SavedTargets $targets -MonitorIdPattern $MonitorIdPattern -StreamTarget $StreamTarget).Count -gt 0) {
+            $r = Set-VddFullLayout -What 'Windows layout' -Layout $layout -LayoutTargets $targets -MonitorIdPattern $MonitorIdPattern -StreamTarget $StreamTarget -AccessWaitSeconds $AccessWaitSeconds
             if ($r -ne 0) { Write-VddLog "Could not turn on the other connected monitors: $(Get-VddWin32ErrorText $r)" 'WARN' }
         }
     } catch {
@@ -1336,11 +1355,11 @@ function Get-VddMonitorIdFromPath {
 }
 
 # Every active physical display (any active path not driven by $VirtualGdiName and whose monitor
-# does not match $MonitorIdPattern), with its current mode and pixel rate (width x height x refresh
+# does not match $MonitorIdPattern and is not the stream display $StreamTarget), with its current mode and pixel rate (width x height x refresh
 # rate), sorted least demanding first. Ties are broken by monitor device path so the order never
 # depends on enumeration order.
 function Get-VddPhysicalDisplayCandidates {
-    param([string]$VirtualGdiName = '', [string]$MonitorIdPattern)
+    param([string]$VirtualGdiName = '', [string]$MonitorIdPattern, [string]$StreamTarget)
     $s = [SunshineVdd.Ccd]::Query($true)
     $gdi = @{}
     foreach ($d in Get-VddDisplays) { if ($d.Attached) { $gdi[$d.DeviceName.ToUpperInvariant()] = $d } }
@@ -1352,6 +1371,7 @@ function Get-VddPhysicalDisplayCandidates {
         if ($VirtualGdiName -and $source -ieq $VirtualGdiName) { continue }
         $target = [string][SunshineVdd.Ccd]::GetTargetDevicePath($s, $i)
         if ($MonitorIdPattern -and $target -like "*$MonitorIdPattern*") { continue }
+        if ($StreamTarget -and $target -eq $StreamTarget) { continue }
         if (-not $target -or $seen.ContainsKey($target)) { continue }
         $seen[$target] = $true
         $info = $null
@@ -1479,9 +1499,9 @@ function Write-VddDatabaseLayout {
 
 # The active physical displays (see Get-VddPhysicalDisplayCandidates), keyed by monitor device path.
 function Get-VddPhysicalDisplayMap {
-    param([string]$VirtualGdiName = '', [string]$MonitorIdPattern)
+    param([string]$VirtualGdiName = '', [string]$MonitorIdPattern, [string]$StreamTarget)
     $map = @{}
-    foreach ($c in @(Get-VddPhysicalDisplayCandidates -VirtualGdiName $VirtualGdiName -MonitorIdPattern $MonitorIdPattern)) { $map[$c.Target] = $c }
+    foreach ($c in @(Get-VddPhysicalDisplayCandidates -VirtualGdiName $VirtualGdiName -MonitorIdPattern $MonitorIdPattern -StreamTarget $StreamTarget)) { $map[$c.Target] = $c }
     return $map
 }
 
@@ -1530,6 +1550,264 @@ function Set-VddStreamLayout {
     $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
     $r = [SunshineVdd.Ccd]::Apply($layout, $flags)
     if ($r -ne 0) { throw "SetDisplayConfig(stream layout) failed: $(Get-VddWin32ErrorText $r)" }
+}
+
+# ---------------------------------------------------------------------------
+# Stream display: a physical display (such as an HDMI dummy plug) that is streamed in place of the
+# virtual display (-StreamDisplay) and is off whenever no stream is running
+# ---------------------------------------------------------------------------
+
+# Every connected monitor except the virtual display, with its device path (Target), monitor ID,
+# friendly name, whether it is on, and its current mode.
+function Get-VddMonitorList {
+    param([string]$MonitorIdPattern)
+    $active = [SunshineVdd.Ccd]::Query($true)
+    $gdi = @{}
+    foreach ($d in Get-VddDisplays) { if ($d.Attached) { $gdi[$d.DeviceName.ToUpperInvariant()] = $d } }
+    $on = @{}
+    for ($i = 0; $i -lt $active.PathCount; $i++) {
+        if (-not [SunshineVdd.Ccd]::IsPathActive($active, $i)) { continue }
+        $on[[string][SunshineVdd.Ccd]::GetTargetDevicePath($active, $i)] = ([string][SunshineVdd.Ccd]::GetSourceGdiName($active, $i)).ToUpperInvariant()
+    }
+    $connected = Get-VddConnectedTargets
+    foreach ($target in @($connected.Keys | Sort-Object)) {
+        if ($MonitorIdPattern -and $target -like "*$MonitorIdPattern*") { continue }
+        $info = $null
+        if ($on.ContainsKey($target) -and $gdi.ContainsKey($on[$target])) { $info = $gdi[$on[$target]] }
+        $state = 'off'
+        if ($on.ContainsKey($target)) { $state = 'on' }
+        if ($info) {
+            $state = "on, $($info.Width)x$($info.Height)@$($info.Frequency)"
+            if ($info.Primary) { $state += ', primary' }
+        }
+        [pscustomobject]@{
+            Target    = $target
+            MonitorId = (Get-VddMonitorIdFromPath $target)
+            Name      = [string]$connected[$target].Name
+            State     = $state
+        }
+    }
+}
+
+# One line per connected monitor, for messages and the log.
+function Format-VddMonitorList {
+    param([object[]]$Monitors = @())
+    if ($Monitors.Count -eq 0) { return '  none' }
+    return (($Monitors | ForEach-Object { '  {0}  "{1}"  ({2})  {3}' -f $_.MonitorId, $_.Name, $_.State, $_.Target }) -join "`n")
+}
+
+# The connected monitors that $Name describes: a monitor ID such as IDVED11, a friendly name, or a
+# monitor device path. Wildcards work and case is ignored. \\.\DISPLAYn names are not matched, because
+# Windows can give them to another monitor.
+function Find-VddStreamDisplay {
+    param([Parameter(Mandatory)][string]$Name, [string]$MonitorIdPattern)
+    return @(Get-VddMonitorList -MonitorIdPattern $MonitorIdPattern | Where-Object {
+            $_.MonitorId -eq $Name -or $_.Name -eq $Name -or $_.Target -eq $Name -or
+            $_.MonitorId -like $Name -or $_.Name -like $Name -or $_.Target -like $Name
+        })
+}
+
+# Device path of the stream display $Name, or '' when it isn't connected. With several matches the
+# first by device path is used, so that every run picks the same one.
+function Resolve-VddStreamDisplay {
+    param([Parameter(Mandatory)][string]$Name, [string]$MonitorIdPattern)
+    $found = @(Find-VddStreamDisplay -Name $Name -MonitorIdPattern $MonitorIdPattern)
+    if ($found.Count -eq 0) { return '' }
+    if ($found.Count -gt 1) { Write-VddLog "-StreamDisplay '$Name' matches $($found.Count) monitors; using $($found[0].Target)" 'WARN' }
+    return $found[0].Target
+}
+
+function Get-VddActiveTargets {
+    return @(Get-VddSnapshotTargets -Snapshot ([SunshineVdd.Ccd]::Query($true)))
+}
+
+# Whether the stream display is on although another physical monitor is connected. When it is the only
+# one it has to stay on, because Windows needs at least one active display.
+function Test-VddStreamDisplayLeftOn {
+    param([string]$StreamTarget, [string]$MonitorIdPattern)
+    if (-not $StreamTarget -or (Get-VddActiveTargets) -notcontains $StreamTarget) { return $false }
+    if (@(Get-VddUnsavedTargets -MonitorIdPattern $MonitorIdPattern -StreamTarget $StreamTarget).Count -eq 0) {
+        Write-VddLog 'The stream display is the only monitor connected; leaving it on, because Windows needs one' 'WARN'
+        return $false
+    }
+    return $true
+}
+
+# Windows treats the display at (0,0) as primary. If no display of $Layout is there, shifts the layout
+# so that the one closest to it is.
+function Set-VddLayoutOrigin {
+    param([Parameter(Mandatory)]$Layout)
+    $best = $null
+    for ($i = 0; $i -lt $Layout.PathCount; $i++) {
+        $x = 0; $y = 0
+        if (-not [SunshineVdd.Ccd]::GetSourcePosition($Layout, $i, [ref]$x, [ref]$y)) { continue }
+        $distance = [math]::Abs($x) + [math]::Abs($y)
+        if ($null -eq $best -or $distance -lt $best.Distance) { $best = @{ Distance = $distance; X = $x; Y = $y } }
+    }
+    if ($best -and $best.Distance -gt 0) { [SunshineVdd.Ccd]::OffsetSourcePositions($Layout, -$best.X, -$best.Y) }
+}
+
+# A copy of $Snapshot's active paths without the monitor $Target (a device path).
+function Get-VddLayoutWithout {
+    param([Parameter(Mandatory)]$Snapshot, [Parameter(Mandatory)][string]$Target)
+    $indices = New-Object 'System.Collections.Generic.List[int]'
+    $luids = New-Object 'System.Collections.Generic.List[long]'
+    $ids = New-Object 'System.Collections.Generic.List[uint32]'
+    for ($i = 0; $i -lt $Snapshot.PathCount; $i++) {
+        if (-not [SunshineVdd.Ccd]::IsPathActive($Snapshot, $i)) { continue }
+        if ([SunshineVdd.Ccd]::GetTargetDevicePath($Snapshot, $i) -eq $Target) { continue }
+        $indices.Add($i)
+        $luids.Add([SunshineVdd.Ccd]::GetTargetAdapterLuid($Snapshot, $i))
+        $ids.Add([SunshineVdd.Ccd]::GetTargetId($Snapshot, $i))
+    }
+    $layout = [SunshineVdd.Ccd]::Remap($Snapshot, $indices.ToArray(), $luids.ToArray(), $ids.ToArray())
+    Set-VddLayoutOrigin -Layout $layout
+    return $layout
+}
+
+# Turns the stream display off and makes Windows remember that. The other displays keep their state,
+# unless the stream display was the only one on: then every other physical monitor is turned on.
+# Returns $true when it is off, or is the only monitor connected.
+function Disable-VddStreamDisplay {
+    param([Parameter(Mandatory)][string]$StreamTarget, [string]$MonitorIdPattern, [int]$AccessWaitSeconds = 0)
+    if (-not (Test-VddStreamDisplayLeftOn -StreamTarget $StreamTarget -MonitorIdPattern $MonitorIdPattern)) { return $true }
+    $layout = Get-VddLayoutWithout -Snapshot ([SunshineVdd.Ccd]::Query($true)) -Target $StreamTarget
+    if ($layout.PathCount -eq 0) {
+        $r = Set-VddFullLayout -What 'other monitors' -Layout $layout -MonitorIdPattern $MonitorIdPattern -StreamTarget $StreamTarget -AccessWaitSeconds $AccessWaitSeconds
+    } else {
+        $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor
+        [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
+        $call = { [SunshineVdd.Ccd]::Apply($layout, $flags) }.GetNewClosure()
+        $r = Invoke-VddSetDisplayConfig -What 'stream display off' -Call $call -AccessWaitSeconds $AccessWaitSeconds
+    }
+    if ($r -ne 0) { Write-VddLog "SetDisplayConfig(stream display off) failed: $(Get-VddWin32ErrorText $r)" 'WARN' }
+    if ((Get-VddActiveTargets) -contains $StreamTarget) { return $false }
+    Write-VddLog "Turned the stream display off: $StreamTarget"
+    return $true
+}
+
+# Turns the stream display on next to the displays that are on now, and waits for it to join the
+# desktop. A stream display that duplicates another display gets its own part of the desktop. Windows
+# remembers the result only with -Save. Returns its display (see Get-VddDisplays), or throws.
+function Enable-VddStreamDisplay {
+    param([Parameter(Mandatory)][string]$StreamTarget, [int]$TimeoutSeconds = 20, [int]$AccessWaitSeconds = 0, [switch]$Save)
+    $display = Get-VddOwnDisplay -Target $StreamTarget
+    if ($display) {
+        Write-VddLog 'The stream display is already on'
+        return $display
+    }
+    $others = Get-VddLayoutWithout -Snapshot ([SunshineVdd.Ccd]::Query($true)) -Target $StreamTarget
+    $layout = Add-VddUnsavedTargets -Layout $others -Targets @($StreamTarget) -Primary (Get-VddSnapshotPrimaryTarget -Snapshot $others)
+    $flags = [SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_USE_SUPPLIED_DISPLAY_CONFIG -bor [SunshineVdd.Ccd]::SDC_ALLOW_CHANGES
+    if ($Save) { $flags = $flags -bor [SunshineVdd.Ccd]::SDC_SAVE_TO_DATABASE }
+    $call = { [SunshineVdd.Ccd]::Apply($layout, $flags) }.GetNewClosure()
+    $r = Invoke-VddSetDisplayConfig -What 'stream display on' -Call $call -AccessWaitSeconds $AccessWaitSeconds
+    $extend = $r -ne 0
+    if ($extend) { Write-VddLog "SetDisplayConfig(stream display on) failed: $(Get-VddWin32ErrorText $r)" 'WARN' }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $extendAt = (Get-Date).AddSeconds([math]::Max(3, [int]($TimeoutSeconds / 3)))
+    $extended = $false
+    while ($true) {
+        $display = Get-VddOwnDisplay -Target $StreamTarget
+        if ($display) { return $display }
+        $now = Get-Date
+        if (-not $extended -and ($extend -or $now -ge $extendAt)) {
+            Write-VddLog 'The stream display is not on the desktop yet; applying extend topology'
+            [void][SunshineVdd.Ccd]::ApplyTopology([SunshineVdd.Ccd]::SDC_APPLY -bor [SunshineVdd.Ccd]::SDC_TOPOLOGY_EXTEND)
+            $extended = $true
+            continue
+        }
+        if ($now -ge $deadline) {
+            Write-VddDisplayList 'Displays at timeout:'
+            throw "The stream display did not appear on the desktop within $TimeoutSeconds seconds"
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+# The attached display (see Get-VddDisplays) that shows only on the monitor $Target, or $null when the
+# monitor is off or duplicates another one.
+function Get-VddOwnDisplay {
+    param([Parameter(Mandatory)][string]$Target)
+    $s = [SunshineVdd.Ccd]::Query($true)
+    $name = ''
+    $sources = @()
+    for ($i = 0; $i -lt $s.PathCount; $i++) {
+        if (-not [SunshineVdd.Ccd]::IsPathActive($s, $i)) { continue }
+        $source = [string][SunshineVdd.Ccd]::GetSourceGdiName($s, $i)
+        $sources += $source
+        if ([SunshineVdd.Ccd]::GetTargetDevicePath($s, $i) -eq $Target) { $name = $source }
+    }
+    if (-not $name -or @($sources | Where-Object { $_ -eq $name }).Count -ne 1) { return $null }
+    return (Get-VddDisplays | Where-Object { $_.Attached -and $_.DeviceName -eq $name } | Select-Object -First 1)
+}
+
+# Orders the modes a display offers ("WxH@Hz" strings, as Gdi.GetModes returns them) from the closest
+# to the client's mode to the least close: every refresh rate of a resolution before the next resolution.
+# Resolution: the client's own if offered. Otherwise by the detail that reaches the client once
+# Sunshine has scaled the picture to fit its screen, weighted by the share of that screen the picture
+# fills, less a third of the pixels that scaling throws away. That prefers 2560x1440 to 3840x2160 for
+# a 3440x1440 client, for example.
+# Refresh rates: the client's own first, then those above it from the lowest up, so the stream keeps its
+# frame rate, then those below it from the highest down. 1 Hz below counts as equal (Windows lists
+# 59.94 Hz as 59).
+function Get-VddClosestModes {
+    param([string[]]$Modes = @(), [Parameter(Mandatory)][int]$Width, [Parameter(Mandatory)][int]$Height, [Parameter(Mandatory)][int]$RefreshRate)
+    $sizes = @{}
+    foreach ($mode in $Modes) {
+        if ($mode -notmatch '^(\d+)x(\d+)@(\d+)$') { continue }
+        $key = "$($Matches[1])x$($Matches[2])"
+        if (-not $sizes.ContainsKey($key)) { $sizes[$key] = @{ Width = [int]$Matches[1]; Height = [int]$Matches[2]; Rates = @() } }
+        $sizes[$key].Rates += [int]$Matches[3]
+    }
+    $list = foreach ($size in $sizes.Values) {
+        $area = [double]$size.Width * $size.Height
+        # Doubles throughout: [math]::Min rounds when one of its arguments is an integer.
+        $scale = [math]::Min([double]$Width / $size.Width, [double]$Height / $size.Height)
+        $filled = $area * $scale * $scale / ([double]$Width * $Height)
+        $detail = $area * [math]::Pow([math]::Min(1.0, $scale), 2)
+        $rates = @($size.Rates | Sort-Object)
+        $ordered = @(@($rates | Where-Object { $_ -eq $RefreshRate }) + @($rates | Where-Object { $_ -ge $RefreshRate - 1 }) +
+            @($rates | Sort-Object -Descending) | Select-Object -Unique)
+        [pscustomobject]@{
+            Width       = $size.Width
+            Height      = $size.Height
+            Rates       = $ordered
+            Exact       = ($size.Width -eq $Width -and $size.Height -eq $Height)
+            # Rounded, so that equal scores compare as equal.
+            Score       = [math]::Round(($detail * $filled - ($area - $detail) / 3) / 1000)
+            Filled      = [math]::Round($filled, 3)
+        }
+    }
+    $sorted = @($list | Sort-Object -Property @{ Expression = 'Exact'; Descending = $true }, @{ Expression = 'Score'; Descending = $true },
+        @{ Expression = 'Filled'; Descending = $true }, @{ Expression = 'Width'; Descending = $true })
+    return @(foreach ($size in $sorted) {
+            foreach ($rate in $size.Rates) { [pscustomobject]@{ Width = $size.Width; Height = $size.Height; RefreshRate = $rate } }
+        })
+}
+
+# Sets the stream display to the client's mode, or to the closest one it offers and accepts. Never
+# throws for lack of a mode: at worst the display keeps the mode it has.
+function Set-VddClosestMode {
+    param([Parameter(Mandatory)][string]$GdiName, [Parameter(Mandatory)][int]$Width, [Parameter(Mandatory)][int]$Height, [Parameter(Mandatory)][int]$RefreshRate)
+    $offered = @([SunshineVdd.Gdi]::GetModes($GdiName))
+    Write-VddLog "Modes $GdiName offers: $($offered -join ', ')"
+    $wanted = "${Width}x${Height}@${RefreshRate}"
+    foreach ($mode in @(Get-VddClosestModes -Modes $offered -Width $Width -Height $Height -RefreshRate $RefreshRate)) {
+        $text = "$($mode.Width)x$($mode.Height)@$($mode.RefreshRate)"
+        $r = [SunshineVdd.Gdi]::SetMode($GdiName, $mode.Width, $mode.Height, $mode.RefreshRate, $true)
+        if ($r -eq 0) { $r = [SunshineVdd.Gdi]::SetMode($GdiName, $mode.Width, $mode.Height, $mode.RefreshRate, $false) }
+        if ($r -eq 0) {
+            if ($text -eq $wanted) {
+                Write-VddLog "Set $GdiName to $text"
+            } else {
+                Write-VddLog "$GdiName does not offer $wanted; set it to the closest mode it has: $text" 'WARN'
+            }
+            return
+        }
+        Write-VddLog "Mode $text rejected ($(Get-VddDispChangeText $r)); trying the next closest" 'WARN'
+    }
+    Write-VddLog "$GdiName accepted no mode; it keeps the one it has" 'WARN'
 }
 
 # ---------------------------------------------------------------------------

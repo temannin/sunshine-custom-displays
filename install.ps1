@@ -12,6 +12,11 @@
 #   3. Backs up sunshine.conf, then adds or updates only this project's global_prep_cmd entry,
 #      keeping every other prep command as it was.
 #   4. Restarts the Sunshine service so it reads the new configuration.
+# Without a choice option, at an interactive console, it asks what to stream and what the other
+# monitors do, and offers to uninstall an existing setup.
+# With -StreamDisplay, sessions use a physical display such as an HDMI dummy plug instead of a
+# virtual one, and the installer turns that display off until a stream starts. -ListDisplays shows the
+# values it accepts. Uninstalling, or choosing the virtual display again, turns the display on again.
 # -Uninstall restores the display if a session is still active, removes the entry, restarts
 # Sunshine, and deletes the scripts.
 #
@@ -28,6 +33,11 @@ param(
     # Passed to Connect-VirtualDisplay.ps1 (implies -KeepOnePhysicalDisplay): the monitor to keep on,
     # e.g. its monitor ID DELA0A3.
     [string]$PhysicalDisplayToKeep,
+    # Passed to both scripts: stream this physical display (e.g. an HDMI dummy plug) instead of a
+    # virtual one, and keep it off when no stream is running. Its monitor ID, e.g. IDVED11, or name.
+    [string]$StreamDisplay,
+    # Only list the connected monitors with their monitor IDs and names; install nothing.
+    [switch]$ListDisplays,
     # Branch, tag, or commit to download the scripts from.
     [string]$Ref = 'main',
     [string]$Repository = 'temannin/sunshine-custom-displays',
@@ -37,14 +47,16 @@ param(
     [string]$ServiceName = 'SunshineService',
     [switch]$NoServiceRestart,
     # Internal: set when the script relaunched itself elevated.
-    [switch]$Elevated
+    [switch]$Elevated,
+    # Internal: set on the elevated copy when the original could not ask questions.
+    [switch]$NoPrompt
 )
 
 function Invoke-SunshineVddInstaller {
     param($Options)
 
     $ErrorActionPreference = 'Stop'
-    $scriptFiles = @('SunshineVdd.psm1', 'Connect-VirtualDisplay.ps1', 'Disconnect-VirtualDisplay.ps1', 'Watch-EscapeRecovery.ps1')
+    $scriptFiles = @('SunshineVdd.psm1', 'Connect-VirtualDisplay.ps1', 'Disconnect-VirtualDisplay.ps1', 'Watch-EscapeRecovery.ps1', 'Set-StreamDisplay.ps1')
     $settingsFiles = @('scaling.json', 'mods.json')
     $rawBase = "https://raw.githubusercontent.com/$($Options.Repository)/$($Options.Ref)"
 
@@ -61,10 +73,12 @@ function Invoke-SunshineVddInstaller {
 
     function Start-ElevatedCopy {
         $argText = @('-Elevated')
+        if (-not (Test-CanAsk)) { $argText += '-NoPrompt' }
         if ($Options.Uninstall) { $argText += '-Uninstall' }
         if ($Options.DisablePhysicalDisplays) { $argText += '-DisablePhysicalDisplays' }
         if ($Options.KeepOnePhysicalDisplay) { $argText += '-KeepOnePhysicalDisplay' }
         if ($Options.PhysicalDisplayToKeep) { $argText += '-PhysicalDisplayToKeep ' + (ConvertTo-PsLiteral $Options.PhysicalDisplayToKeep) }
+        if ($Options.StreamDisplay) { $argText += '-StreamDisplay ' + (ConvertTo-PsLiteral $Options.StreamDisplay) }
         if ($Options.NoServiceRestart) { $argText += '-NoServiceRestart' }
         $argText += '-Ref ' + (ConvertTo-PsLiteral $Options.Ref)
         $argText += '-Repository ' + (ConvertTo-PsLiteral $Options.Repository)
@@ -108,6 +122,38 @@ function Invoke-SunshineVddInstaller {
             if ($prop -and ("$($prop.Value)" -match '(Connect|Disconnect)-VirtualDisplay\.ps1')) { return $true }
         }
         return $false
+    }
+
+    # The choices in this project's entry in sunshine.conf, or $null without one. DoExtra and UndoExtra
+    # are the other parameters of its commands, such as ones added by hand.
+    function Get-InstalledChoices([string]$Path) {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        foreach ($line in ([IO.File]::ReadAllText($Path) -split "`r?`n")) {
+            if ($line -notmatch '^\s*global_prep_cmd\s*=\s*(.+)$') { continue }
+            # Update-SunshineConfig reports a value that can't be parsed.
+            try { $parsed = ConvertFrom-Json -InputObject $Matches[1] } catch { return $null }
+            foreach ($e in @($parsed)) {
+                if ($null -eq $e -or -not (Test-OurEntry $e)) { continue }
+                $value = '\s+(?:"([^"]*)"|''([^'']*)''|(\S+))'
+                $choices = @{ DisablePhysicalDisplays = $false; KeepOnePhysicalDisplay = $false; PhysicalDisplayToKeep = ''; StreamDisplay = '' }
+                $do = "$($e.do)" -replace '^.*VirtualDisplay\.ps1"?', ''
+                $undo = "$($e.undo)" -replace '^.*VirtualDisplay\.ps1"?', ''
+                foreach ($name in @('PhysicalDisplayToKeep', 'StreamDisplay')) {
+                    if ($do -match "-$name$value") { $choices[$name] = "$($Matches[1])$($Matches[2])$($Matches[3])" }
+                    $do = $do -replace "-$name$value", ''
+                    $undo = $undo -replace "-$name$value", ''
+                }
+                foreach ($name in @('DisablePhysicalDisplays', 'KeepOnePhysicalDisplay')) {
+                    $choices[$name] = $do -match "-$name(?!\S)"
+                    $do = $do -replace "-$name(?!\S)", ''
+                }
+                if ($choices.PhysicalDisplayToKeep) { $choices.KeepOnePhysicalDisplay = $true }
+                $choices.DoExtra = $do.Trim()
+                $choices.UndoExtra = $undo.Trim()
+                return $choices
+            }
+        }
+        return $null
     }
 
     # Returns $true when sunshine.conf was changed.
@@ -173,15 +219,16 @@ function Invoke-SunshineVddInstaller {
         return $true
     }
 
+    # Returns $true when Sunshine was restarted, which ends any running session.
     function Restart-Sunshine {
         if ($Options.NoServiceRestart) {
             Write-Problem 'Skipping the Sunshine restart (-NoServiceRestart); restart Sunshine yourself to apply the change'
-            return
+            return $false
         }
         $svc = Get-Service -Name $Options.ServiceName -ErrorAction SilentlyContinue
         if (-not $svc) {
             Write-Problem "Service $($Options.ServiceName) not found; restart Sunshine yourself to apply the change"
-            return
+            return $false
         }
         if ($svc.Status -eq 'Running') {
             Write-Step "Restarting $($Options.ServiceName) (active streams will disconnect)"
@@ -189,6 +236,222 @@ function Invoke-SunshineVddInstaller {
         } else {
             Write-Step "Starting $($Options.ServiceName)"
             Start-Service -Name $Options.ServiceName
+        }
+        return $true
+    }
+
+    # Runs Set-StreamDisplay.ps1 from $Directory in a PowerShell of its own, because the caller's may
+    # not allow scripts. Returns whether it succeeded; its output goes to the console.
+    function Invoke-StreamDisplayScript([string]$Directory, [string[]]$Arguments) {
+        $path = Join-Path $Directory 'Set-StreamDisplay.ps1'
+        if (-not (Test-Path -LiteralPath $path)) { return $false }
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $path @Arguments | Out-Host
+        return ($LASTEXITCODE -eq 0)
+    }
+
+    # Runs Set-StreamDisplay.ps1 -List from a temporary folder, so that listing installs nothing.
+    function Invoke-DisplayList([string[]]$Arguments) {
+        $directory = Join-Path ([IO.Path]::GetTempPath()) ('sunshine-displays-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        try {
+            foreach ($f in @('SunshineVdd.psm1', 'Set-StreamDisplay.ps1')) {
+                Invoke-WebRequest -UseBasicParsing -Uri "$rawBase/scripts/$f" -OutFile (Join-Path $directory $f)
+            }
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $directory 'Set-StreamDisplay.ps1') -List @Arguments
+        } finally {
+            Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # The connected monitors, or none if they can't be listed.
+    function Get-ConnectedMonitors {
+        $output = @(Invoke-DisplayList @('-Json'))
+        $json = @($output | Where-Object { "$_".StartsWith('[') })
+        if ($LASTEXITCODE -ne 0 -or $json.Count -eq 0) {
+            foreach ($line in $output) { Write-Host $line }
+            return
+        }
+        $monitors = ConvertFrom-Json -InputObject $json[-1]
+        return $monitors
+    }
+
+    function Test-VirtualDisplayDriver {
+        $device = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+                (@($_.HardwareID) -contains 'Root\MttVDD') -or ($_.FriendlyName -in @('Virtual Display Driver', 'IddSampleDriver Device HDR'))
+            })
+        if ($device.Count -eq 0) {
+            Write-Problem 'Virtual Display Driver was not found in Device Manager. Install it first: https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest'
+        } else {
+            Write-Step "Found $($device[0].FriendlyName) [$($device[0].InstanceId)]"
+        }
+    }
+
+    function Test-CanAsk {
+        if ($Options.NoPrompt -or -not [Environment]::UserInteractive -or [Console]::IsInputRedirected) { return $false }
+        return (@([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^[-/]noni' }).Count -eq 0)
+    }
+
+    # Asks a numbered question and returns the index of the chosen answer.
+    function Read-Choice([string]$Question, [string[]]$Choices, [int]$Default = 0) {
+        Write-Host ''
+        Write-Host $Question
+        for ($i = 0; $i -lt $Choices.Count; $i++) {
+            $mark = ''
+            if ($i -eq $Default) { $mark = ' (default)' }
+            Write-Host "  $($i + 1). $($Choices[$i])$mark"
+        }
+        while ($true) {
+            $answer = "$(Read-Host "Enter 1-$($Choices.Count), or press Enter for $($Default + 1)")".Trim()
+            if (-not $answer) { return $Default }
+            $number = 0
+            if ([int]::TryParse($answer, [ref]$number) -and $number -ge 1 -and $number -le $Choices.Count) { return ($number - 1) }
+            Write-Host "'$answer' is not one of the choices"
+        }
+    }
+
+    function Test-MonitorMatch($Monitor, [string]$Value) {
+        foreach ($v in @($Monitor.MonitorId, $Monitor.Name, $Monitor.Target)) {
+            if ($v -eq $Value -or $v -like $Value) { return $true }
+        }
+        return $false
+    }
+
+    # The value that names just this monitor: its ID, or its device path when another one has the same ID.
+    function Get-MonitorValue($Monitor, [object[]]$Monitors) {
+        if (-not $Monitor.MonitorId -or @($Monitors | Where-Object { $_.MonitorId -eq $Monitor.MonitorId }).Count -gt 1) { return $Monitor.Target }
+        return $Monitor.MonitorId
+    }
+
+    # Puts the answers into $Options, as if they had been given as parameters. Returns $false when the
+    # user declines the summary.
+    function Read-Choices($Installed) {
+        if ($Installed -and (Read-Choice 'This is already set up. What do you want to do?' @('Change settings or update', 'Uninstall')) -eq 1) {
+            $Options.Uninstall = $true
+            return ((Read-Choice 'Uninstall and remove the prep command from Sunshine?' @('Yes', 'No, change nothing')) -eq 0)
+        }
+        $current = $Installed
+        if (-not $current) { $current = @{ DisablePhysicalDisplays = $false; KeepOnePhysicalDisplay = $false; PhysicalDisplayToKeep = ''; StreamDisplay = '' } }
+
+        $monitors = @(Get-ConnectedMonitors)
+        if ($monitors.Count -eq 0) { Write-Problem 'The monitors cannot be listed (run this at the PC, not through Remote Desktop, to pick one)' }
+
+        $labels = @('A virtual display in the client''s own resolution')
+        $values = @('')
+        $default = 0
+        $installedStream = $current.StreamDisplay
+        $matching = @()
+        if ($installedStream) { $matching = @($monitors | Where-Object { Test-MonitorMatch $_ $installedStream }) }
+        foreach ($m in $monitors) {
+            $value = Get-MonitorValue $m $monitors
+            if ($matching.Count -gt 0 -and $m.Target -eq $matching[0].Target) {
+                $default = $values.Count
+                if ($matching.Count -eq 1) { $value = $installedStream }
+            }
+            $labels += "$($m.Name) (monitor ID $($m.MonitorId), $($m.State))"
+            $values += $value
+        }
+        $unmatched = $installedStream -and $matching.Count -eq 0
+        if ($unmatched) {
+            $reason = 'is not connected now'
+            $warning = 'is not connected; streams fail until it is plugged in'
+            if ($monitors.Count -eq 0) {
+                $reason = 'could not be checked'
+                $warning = 'could not be checked; streams fail if it is not connected'
+            }
+            $default = $values.Count
+            $labels += "Keep '$installedStream', which $reason"
+            $values += $installedStream
+        }
+        Write-Host ''
+        Write-Host 'A monitor you choose here, such as an HDMI dummy plug, is turned off whenever no stream is running.'
+        $picked = Read-Choice 'What should be streamed?' $labels $default
+        $Options.StreamDisplay = $values[$picked]
+        $streamText = $labels[$picked]
+        if ($unmatched -and $picked -eq ($values.Count - 1)) { $Options.StreamDisplayWarning = "'$installedStream' $warning" }
+        if (-not $Options.StreamDisplay) { Test-VirtualDisplayDriver }
+
+        $default = 0
+        if ($current.KeepOnePhysicalDisplay) { $default = 1 }
+        if ($current.DisablePhysicalDisplays) { $default = 2 }
+        $mode = Read-Choice 'What should the other monitors do while streaming?' @('All stay on', 'One stays on',
+            'All turn off (press Esc three times at the PC to get them back)') $default
+        $Options.KeepOnePhysicalDisplay = $mode -eq 1
+        $Options.DisablePhysicalDisplays = $mode -eq 2
+        $othersText = @('all stay on', 'one stays on', 'all turn off')[$mode]
+
+        if ($mode -eq 1) {
+            $others = @($monitors)
+            $streamed = $null
+            if ($Options.StreamDisplay) {
+                $streamed = @($monitors | Where-Object { Test-MonitorMatch $_ $Options.StreamDisplay }) | Select-Object -First 1
+                if ($streamed) { $others = @($monitors | Where-Object { $_.Target -ne $streamed.Target }) }
+            }
+            $keepLabels = @('The least demanding one')
+            $keepValues = @('')
+            $default = 0
+            $installedKeep = $current.PhysicalDisplayToKeep
+            foreach ($m in $others) {
+                $value = Get-MonitorValue $m $monitors
+                if ($default -eq 0 -and $installedKeep -and (Test-MonitorMatch $m $installedKeep)) {
+                    $default = $keepValues.Count
+                    $value = $installedKeep
+                }
+                $keepLabels += "$($m.Name) (monitor ID $($m.MonitorId), $($m.State))"
+                $keepValues += $value
+            }
+            if ($default -eq 0 -and $installedKeep -and $installedKeep -ne $Options.StreamDisplay -and
+                -not ($streamed -and (Test-MonitorMatch $streamed $installedKeep))) {
+                $default = $keepValues.Count
+                $keepLabels += "Keep the current setting '$installedKeep' (no monitor listed here matches it)"
+                $keepValues += $installedKeep
+            }
+            $picked = Read-Choice 'Which monitor stays on?' $keepLabels $default
+            $Options.PhysicalDisplayToKeep = $keepValues[$picked]
+            $othersText = "one stays on: $($keepLabels[$picked])"
+        }
+
+        Write-Host ''
+        Write-Host 'Summary'
+        Write-Host "  Streamed:       $streamText"
+        Write-Host "  Other monitors: $othersText"
+        if ($Installed) {
+            $Options.DoExtra = $Installed.DoExtra
+            $Options.UndoExtra = $Installed.UndoExtra
+            if ($Options.DoExtra) { Write-Host "  Also kept on the do command:   $($Options.DoExtra)" }
+            if ($Options.UndoExtra) { Write-Host "  Also kept on the undo command: $($Options.UndoExtra)" }
+        }
+        return ((Read-Choice 'Apply these settings? Sunshine restarts if they changed.' @('Yes', 'No, change nothing')) -eq 0)
+    }
+
+    # Turns a display that is no longer the stream display on again.
+    function Enable-FormerStreamDisplay([string]$Name) {
+        Write-Step "Turning '$Name' on again, now that it is not the stream display"
+        if (-not (Invoke-StreamDisplayScript $Options.InstallDirectory @('-On', '-Name', $Name))) {
+            Write-Problem "Could not turn '$Name' on; turn it on in Settings > System > Display"
+        }
+    }
+
+    # Leaves the displays as they have to be when no stream is running, after the option changed from
+    # $Previous to $Options.StreamDisplay.
+    function Update-StreamDisplay([string]$Previous, [bool]$Restarted) {
+        $new = $Options.StreamDisplay
+        if (-not $Previous -and -not $new) { return }
+        if (Test-Path -LiteralPath (Join-Path $Options.InstallDirectory 'state\state.json')) {
+            if (-not $Restarted) {
+                Write-Problem 'A stream session is still recorded, so the displays are left alone. Quit App in Moonlight, then run this command again'
+                # The next run can't know this name any more: it is gone from sunshine.conf.
+                if ($Previous -and $Previous -ne $new) { Write-Note "Then also turn '$Previous' on in Settings > System > Display" }
+                return
+            }
+            Write-Step 'A stream session is still recorded; restoring the normal display layout first'
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Options.InstallDirectory 'Disconnect-VirtualDisplay.ps1') | Out-Host
+        }
+        if ($Previous -and $Previous -ne $new) { Enable-FormerStreamDisplay $Previous }
+        if ($new -and -not $Options.StreamDisplayWarning) {
+            Write-Step "Turning '$new' off until a stream starts"
+            if (-not (Invoke-StreamDisplayScript $Options.InstallDirectory @('-Off', '-Name', $new))) {
+                Write-Problem "Could not turn '$new' off; turn it off in Settings > System > Display (Disconnect this display)"
+            }
         }
     }
 
@@ -207,6 +470,20 @@ function Invoke-SunshineVddInstaller {
         throw '-PhysicalDisplayToKeep cannot contain a double quote (")'
     }
 
+    if ($Options.StreamDisplay -match '"') {
+        throw '-StreamDisplay cannot contain a double quote (")'
+    }
+    if ($Options.StreamDisplay -like '\\.\*') {
+        throw "-StreamDisplay needs a monitor ID or name, because Windows can give $($Options.StreamDisplay) to another monitor. -ListDisplays shows them"
+    }
+
+    if ($Options.ListDisplays) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+        Invoke-DisplayList | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Could not list the displays' }
+        return
+    }
+
     if (-not (Test-Admin)) {
         if ($Options.Elevated) { throw 'Still not running as administrator after elevation' }
         Start-ElevatedCopy
@@ -216,6 +493,15 @@ function Invoke-SunshineVddInstaller {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
     $confPath = Resolve-SunshineConfig
     Write-Step "Sunshine config: $confPath"
+    $installed = Get-InstalledChoices $confPath
+    $previousStreamDisplay = ''
+    if ($installed) { $previousStreamDisplay = $installed.StreamDisplay }
+
+    $ask = -not ($Options.Uninstall -or $Options.DisablePhysicalDisplays -or $Options.KeepOnePhysicalDisplay -or $Options.StreamDisplay) -and (Test-CanAsk)
+    if ($ask -and -not (Read-Choices $installed)) {
+        Write-Step 'Nothing was changed'
+        return
+    }
 
     if ($Options.Uninstall) {
         $disconnect = Join-Path $Options.InstallDirectory 'Disconnect-VirtualDisplay.ps1'
@@ -224,7 +510,8 @@ function Invoke-SunshineVddInstaller {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $disconnect
         }
         Write-Step 'Removing the prep command from sunshine.conf'
-        if (Update-SunshineConfig $confPath $null) { Restart-Sunshine }
+        if (Update-SunshineConfig $confPath $null) { [void](Restart-Sunshine) }
+        if ($previousStreamDisplay) { Enable-FormerStreamDisplay $previousStreamDisplay }
         foreach ($f in $scriptFiles) {
             $p = Join-Path $Options.InstallDirectory $f
             if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
@@ -236,14 +523,7 @@ function Invoke-SunshineVddInstaller {
         return
     }
 
-    $device = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
-            (@($_.HardwareID) -contains 'Root\MttVDD') -or ($_.FriendlyName -in @('Virtual Display Driver', 'IddSampleDriver Device HDR'))
-        })
-    if ($device.Count -eq 0) {
-        Write-Problem 'Virtual Display Driver was not found in Device Manager. Install it first: https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest'
-    } else {
-        Write-Step "Found $($device[0].FriendlyName) [$($device[0].InstanceId)]"
-    }
+    if (-not $ask -and -not $Options.StreamDisplay) { Test-VirtualDisplayDriver }
 
     Write-Step "Downloading scripts from $rawBase to $($Options.InstallDirectory)"
     if (-not (Test-Path -LiteralPath $Options.InstallDirectory)) { New-Item -ItemType Directory -Path $Options.InstallDirectory -Force | Out-Null }
@@ -277,21 +557,40 @@ function Invoke-SunshineVddInstaller {
         Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
     }
 
+    $streamExtra = ''
+    if ($Options.StreamDisplay) {
+        Write-Step "Looking for the display to stream: $($Options.StreamDisplay)"
+        if ($Options.StreamDisplayWarning) {
+            Write-Problem $Options.StreamDisplayWarning
+        } elseif (-not (Invoke-StreamDisplayScript $Options.InstallDirectory @('-Find', '-Name', $Options.StreamDisplay))) {
+            throw "-StreamDisplay '$($Options.StreamDisplay)' has to match exactly one connected monitor. sunshine.conf was not changed"
+        }
+        $streamExtra = '-StreamDisplay "{0}"' -f $Options.StreamDisplay
+    }
+
     $extra = ''
     if ($Options.DisablePhysicalDisplays) { $extra = '-DisablePhysicalDisplays' }
     if ($Options.KeepOnePhysicalDisplay) {
         $extra = '-KeepOnePhysicalDisplay'
         if ($Options.PhysicalDisplayToKeep) { $extra += ' -PhysicalDisplayToKeep "{0}"' -f $Options.PhysicalDisplayToKeep }
     }
+    $extra = (@($extra, $streamExtra, $Options.DoExtra) | Where-Object { $_ }) -join ' '
+    $undoExtra = (@($streamExtra, $Options.UndoExtra) | Where-Object { $_ }) -join ' '
     $entry = [pscustomobject][ordered]@{
         'do'       = (Get-PrepCommand 'Connect-VirtualDisplay.ps1' $extra)
         'elevated' = $true
-        'undo'     = (Get-PrepCommand 'Disconnect-VirtualDisplay.ps1' '')
+        'undo'     = (Get-PrepCommand 'Disconnect-VirtualDisplay.ps1' $undoExtra)
     }
     Write-Step 'Adding the prep command to sunshine.conf'
-    if (Update-SunshineConfig $confPath $entry) { Restart-Sunshine }
+    $restarted = $false
+    if (Update-SunshineConfig $confPath $entry) { $restarted = Restart-Sunshine }
+    Update-StreamDisplay $previousStreamDisplay $restarted
 
-    Write-Step "Done. Connect from any Moonlight client; the stream uses a virtual display in the client's own resolution and refresh rate."
+    if ($Options.StreamDisplay) {
+        Write-Step "Done. Connect from any Moonlight client; the stream uses '$($Options.StreamDisplay)' in the mode closest to the client's, and it is off the rest of the time."
+    } else {
+        Write-Step "Done. Connect from any Moonlight client; the stream uses a virtual display in the client's own resolution and refresh rate."
+    }
     Write-Note "Log file: $(Join-Path $Options.InstallDirectory 'logs\sunshine-vdd.log')"
 }
 
@@ -308,6 +607,8 @@ $installerOptions = @{
     DisablePhysicalDisplays = [bool]$DisablePhysicalDisplays
     KeepOnePhysicalDisplay  = [bool]$KeepOnePhysicalDisplay
     PhysicalDisplayToKeep   = $PhysicalDisplayToKeep
+    StreamDisplay           = $StreamDisplay
+    ListDisplays            = [bool]$ListDisplays
     Ref                     = $Ref
     Repository              = $Repository
     InstallDirectory        = $InstallDirectory
@@ -315,6 +616,7 @@ $installerOptions = @{
     ServiceName             = $ServiceName
     NoServiceRestart        = [bool]$NoServiceRestart
     Elevated                = [bool]$Elevated
+    NoPrompt                = [bool]$NoPrompt
     ScriptPath              = $selfPath
 }
 
