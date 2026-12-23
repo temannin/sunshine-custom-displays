@@ -172,7 +172,7 @@ try {
     Assert-Equal 0 (Connect 3440 1440 120) 'an ultrawide client connects'
     Assert-Equal "$dummy 2560x1440 (0,0); $acer 2560x1440 (-2560,0)" (Get-Now) 'in the closest mode'
     Assert-Equal 2 ($sim::Scales[1]) 'scaling follows the mode it got (150%)'
-    Assert-Equal $true (Test-Log 'does not offer 3440x1440@120; set it to the closest mode it has: 2560x1440@60') 'and the log says so'
+    Assert-Equal $true (Test-Log 'does not offer 3440x1440@120; set it to the closest mode it has: 2560x1440@60. For an exact fit, add 3440x1440@120 to this display as a custom resolution') 'and the log says so, and names the resolution to add'
     Assert-Equal 0 (Disconnect @{}) 'undo without parameters succeeds, as after triple-Esc'
     Assert-Equal $acerOnly (Get-Now) 'and turns the dummy plug off too'
 
@@ -186,7 +186,15 @@ try {
     Assert-Equal 0 (Connect 1920 1080 120) 'a rejected refresh rate does not fail the session either'
     Assert-Equal "$dummy 1920x1080 (0,0); $acer 2560x1440 (-2560,0)" (Get-Now) 'the resolution is kept'
     Assert-Equal $true (Test-Log 'set it to the closest mode it has: 1920x1080@100') 'at the next best rate'
+    Assert-Equal $false (Test-Log 'custom resolution') 'without a hint to add a resolution, as the display has it'
     [void](Disconnect)
+    Reset-Pc $acerOn $acer, $dummy
+    $sim::Modes[$dummy] = $dummyModes + '2360x1640@60'
+    Assert-Equal 0 (Connect 2360 1640 60) 'a resolution added to the dummy plug: connect succeeds'
+    Assert-Equal "$dummy 2360x1640 (0,0); $acer 2560x1440 (-2560,0)" (Get-Now) 'and uses it'
+    Assert-Equal $false (Test-Log 'custom resolution') 'without a hint'
+    [void](Disconnect)
+    Reset-Pc $acerOn $acer, $dummy
     $dummyModes | ForEach-Object { $sim::RejectedModes.Add($_) }
     Assert-Equal 0 (Connect 2560 1440 60) 'nor does a display that rejects every mode'
     [void](Disconnect)

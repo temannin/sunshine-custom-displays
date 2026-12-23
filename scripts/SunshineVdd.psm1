@@ -1801,7 +1801,11 @@ function Set-VddClosestMode {
             if ($text -eq $wanted) {
                 Write-VddLog "Set $GdiName to $text"
             } else {
-                Write-VddLog "$GdiName does not offer $wanted; set it to the closest mode it has: $text" 'WARN'
+                # Only for a missing size: a missing refresh rate causes no black bars.
+                $hint = if (@($offered | Where-Object { $_ -like "${Width}x${Height}@*" }).Count) { '' } else {
+                    ". For an exact fit, add $wanted to this display as a custom resolution in the graphics driver's software (see TROUBLESHOOTING.md)"
+                }
+                Write-VddLog "$GdiName does not offer $wanted; set it to the closest mode it has: $text$hint" 'WARN'
             }
             return
         }
