@@ -115,6 +115,13 @@ list empty to run it for every app. Settings live in `C:\ProgramData\SunshineVir
   irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/mods/runelite/install.ps1 | iex
   ```
 
+- **[`pointer-speed`](mods/pointer-speed/README.md)** raises the Windows pointer speed while a client
+  named `iPad` is streaming, then puts it back on Quit App. The speed and the client names are settings:
+
+  ```powershell
+  irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/mods/pointer-speed/install.ps1 | iex
+  ```
+
 ### Your own mods
 
 > **At your own risk.** Your own mods run as administrator every time a stream starts and ends. They are

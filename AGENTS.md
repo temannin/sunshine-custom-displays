@@ -137,6 +137,9 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 - `runelite-stretched-mode` sets `runelite.stretchedmodeplugin` in
   `%USERPROFILE%\.runelite\profiles2\<name>-<id>.properties`. It holds RuneLite's own `.lck` file
   lock while writing, because RuneLite may be saving on exit during undo.
+- `pointer-speed` sets the pointer speed with `SPI_SETMOUSESPEED` without saving it to the user's
+  settings, and only for the names in its `clients` list (`SUNSHINE_CLIENT_NAME`; empty means every
+  client). Undo leaves the speed alone if it is no longer the one the mod set.
 - At an interactive console, `install.ps1` downloads `mods/catalog.json` from its own `-Repository` and
   `-Ref` (`Read-Mods`), and runs the chosen mod's `install.ps1` from there as a script block, with
   `-Uninstall` to remove it. A mod is installed when `mods\<name>.ps1` exists in the install directory,

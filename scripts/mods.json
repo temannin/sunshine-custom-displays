@@ -4,5 +4,11 @@
     "apps": ["RuneLite"],
     "profile": "",
     "runeliteDirectory": ""
+  },
+  "pointer-speed": {
+    "enabled": false,
+    "apps": [],
+    "speed": 12,
+    "clients": ["iPad"]
   }
 }
