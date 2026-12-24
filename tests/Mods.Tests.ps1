@@ -1,5 +1,5 @@
-# Tests Invoke-VddMods and the runelite-stretched-mode mod against temporary files. Changes no
-# display or RuneLite settings and needs no administrator rights:
+# Tests Invoke-VddMods and the bundled mods against temporary files and a stand-in for the pointer
+# speed. Changes no display, RuneLite or mouse settings and needs no administrator rights:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Mods.Tests.ps1
 $ErrorActionPreference = 'Stop'
 $scripts = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts'
@@ -75,6 +75,49 @@ try {
     Remove-Item -LiteralPath $profileFile
     Invoke-Phase Connect
     Write-Host 'ok   a failing mod does not throw'
+
+    # --- pointer-speed, with a stand-in for the Windows calls.
+    Add-Type -TypeDefinition 'namespace SunshineVddMods { public static class PointerSpeed { public static int Value = 10; public static int Get() { return Value; } public static void Set(int speed) { Value = speed; } } }'
+    Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $scripts) 'mods\pointer-speed\pointer-speed.ps1') -Destination (Join-Path $install 'mods')
+    $speedState = Join-Path $state 'mods\pointer-speed.json'
+    function Set-SpeedMod([string]$Json) { [IO.File]::WriteAllText((Join-Path $install 'mods.json'), "{`"pointer-speed`":$Json}") }
+    function Get-Speed { return [SunshineVddMods.PointerSpeed]::Value }
+    $env:SUNSHINE_CLIENT_NAME = 'iPad'
+
+    Copy-Item -LiteralPath (Join-Path $scripts 'mods.json') -Destination $install -Force
+    Invoke-Phase Connect
+    Assert-Equal 10 (Get-Speed) 'the committed mods.json leaves the pointer speed alone'
+
+    Set-SpeedMod '{"enabled":true,"apps":[],"speed":14,"clients":["ipad"]}'
+    Invoke-Phase Connect
+    Assert-Equal 14 (Get-Speed) 'connect sets the pointer speed for a listed client'
+    Invoke-Phase Connect
+    Invoke-Phase Disconnect
+    Assert-Equal 10 (Get-Speed) 'undo restores the original speed after two connects'
+    Assert-Equal $false (Test-Path -LiteralPath $speedState) 'and leaves no state'
+
+    Invoke-Phase Connect
+    Set-SpeedMod '{"enabled":false}'
+    Invoke-Phase Disconnect
+    Assert-Equal 10 (Get-Speed) 'undo works if the mod was turned off mid-stream'
+
+    Set-SpeedMod '{"enabled":true,"speed":14,"clients":["iPad"]}'
+    Invoke-Phase Connect
+    $env:SUNSHINE_CLIENT_NAME = 'TV'
+    Invoke-Phase Connect
+    Assert-Equal 10 (Get-Speed) 'another client gets the original speed, even if the last undo never ran'
+    Set-SpeedMod '{"enabled":true}'
+    Invoke-Phase Connect
+    Assert-Equal 12 (Get-Speed) 'without settings it uses speed 12 for every client'
+    [SunshineVddMods.PointerSpeed]::Value = 9
+    Invoke-Phase Disconnect
+    Assert-Equal 9 (Get-Speed) 'undo keeps a speed the user chose mid-stream'
+    foreach ($bad in @('0', '21', '"fast"', '1.5')) {
+        Set-SpeedMod "{`"enabled`":true,`"speed`":$bad}"
+        Invoke-Phase Connect
+        Assert-Equal 9 (Get-Speed) "speed $bad is refused"
+    }
+    Assert-Equal $false (Test-Path -LiteralPath $speedState) 'which leaves no state'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

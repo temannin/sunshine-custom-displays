@@ -262,6 +262,10 @@ try {
     if (-not $modText.Contains($admin)) { throw "Could not find the administrator check in $modInstaller" }
     $modText = $modText.Replace('$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())', '').Replace($admin, 'return $true')
     $global:remote[$modInstaller] = $modText
+    # The menu numbers below depend on the catalog, so list only RuneLite whatever else it has.
+    $catalog = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $repo 'mods/catalog.json')))
+    $runeLiteOnly = ConvertTo-Json -Depth 5 -InputObject @{ mods = @($catalog.mods | Where-Object { $_.name -eq 'runelite-stretched-mode' }) }
+    $global:remote['mods/catalog.json'] = $runeLiteOnly
     $modFile = Join-Path $install 'mods\runelite-stretched-mode.ps1'
     $modsJson = Join-Path $install 'mods.json'
     $appsJson = Join-Path $root 'apps.json'
@@ -361,7 +365,7 @@ try {
     Assert-Equal $true ($script:output -like '*1. Add your own mod*2. None, finish*') 'an empty catalog is no problem'
 
     # --- The user's own mods. With only RuneLite in the catalog, 2 is "Add your own mod".
-    $global:remote.Remove('mods/catalog.json')
+    $global:remote['mods/catalog.json'] = $runeLiteOnly
     $sources = Join-Path $root 'my scripts'
     New-Item -ItemType Directory -Path $sources -Force | Out-Null
     function New-Source([string]$Name, [string]$Text = '# x') {
@@ -431,7 +435,7 @@ try {
     $global:remote['mods/catalog.json'] = "{`"mods`":[$($good.Replace('new-mod', 'lights'))]}"
     [void](Ask '3', '1', '2')
     Assert-Equal $true ($script:output -like '*1. lights `[off, custom`]*1. New mod `[not installed`]*' -and $script:output -notlike '*1. lights*2. New mod*') 'an own mod hides a catalog mod of the same name until it is removed'
-    $global:remote.Remove('mods/catalog.json')
+    $global:remote['mods/catalog.json'] = $runeLiteOnly
     Assert-Equal $false (Test-Path -LiteralPath $copy) 'removing it deletes the copy'
     Assert-Equal $true (Test-Path -LiteralPath $source) 'but not the original'
     Assert-Equal 'False red' "$((Get-Mods).lights.enabled) $((Get-Mods).lights.color)" 'it is off in mods.json and keeps its settings'
