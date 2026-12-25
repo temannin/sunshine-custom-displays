@@ -17,6 +17,12 @@
       "folder": "smooth-scroll",
       "title": "Smooth Scrolling",
       "description": "Makes trackpad scrolling from an iPad glide and bounce as it does on iPadOS"
+    },
+    {
+      "name": "app-variants",
+      "folder": "app-variants",
+      "title": "App Versions",
+      "description": "Keeps a version of every Sunshine app that leaves the monitors on, in sync with the original"
     }
   ]
 }

@@ -18,5 +18,11 @@
     "glide": 1.6,
     "touchpadApps": ["msedge", "chrome"],
     "clients": ["iPad"]
+  },
+  "app-variants": {
+    "enabled": false,
+    "apps": [],
+    "variants": [{ "suffix": "(monitors on)", "monitors": "on" }],
+    "exclude": []
   }
 }

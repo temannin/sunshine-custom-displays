@@ -129,6 +129,14 @@ list empty to run it for every app. Settings live in `C:\ProgramData\SunshineVir
   irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/mods/smooth-scroll/install.ps1 | iex
   ```
 
+- **[`app-variants`](mods/app-variants/README.md)** keeps a second version of every Sunshine app that leaves
+  the monitors on, such as `Desktop (monitors on)`, in sync with the original. Run this one in PowerShell as
+  administrator:
+
+  ```powershell
+  irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/mods/app-variants/install.ps1 | iex
+  ```
+
 ### Your own mods
 
 > **At your own risk.** Your own mods run as administrator every time a stream starts and ends. They are
