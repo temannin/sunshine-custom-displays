@@ -148,6 +148,12 @@ See the [README](README.md) for installation, streaming modes, and recovery step
   wheel events, which have no device. Injecting can wait for the hook, so the hook only queues work and
   never takes a lock. `ScrollMotion` holds the motion logic without any Windows calls; test it with
   `tests/SmoothScroll.Tests.ps1`. The helper logs to `state\mods\smooth-scroll.log`.
+- `app-variants` copies every app in Sunshine's `apps.json` to a version with `exclude-global-prep-cmd` and
+  the global commands as its own `prep-cmd`, with other monitor flags. It syncs on undo and never restarts
+  Sunshine then, which reads its apps only at startup or when its web page saves one.
+  `mods\app-variants.json` lists the versions it made; only those are changed or removed. Keep it free of
+  background helpers and encoded commands: Microsoft Defender flagged the command that created an earlier
+  draft with both. Test it with `tests/AppVariants.Tests.ps1`.
 - At an interactive console, `install.ps1` downloads `mods/catalog.json` from its own `-Repository` and
   `-Ref` (`Read-Mods`), and runs the chosen mod's `install.ps1` from there as a script block, with
   `-Uninstall` to remove it. A mod is installed when `mods\<name>.ps1` exists in the install directory,
