@@ -11,6 +11,12 @@
       "folder": "pointer-speed",
       "title": "Pointer Speed",
       "description": "Speeds up the mouse while an iPad (or another client you name) is streaming"
+    },
+    {
+      "name": "smooth-scroll",
+      "folder": "smooth-scroll",
+      "title": "Smooth Scrolling",
+      "description": "Makes trackpad scrolling from an iPad glide and bounce as it does on iPadOS"
     }
   ]
 }
