@@ -4,10 +4,22 @@ import path from 'node:path';
 import { createElement as h, useEffect, useState } from 'react';
 import { Box, Text, render, useApp, useInput } from 'ink';
 
-// Number settings: [min, max, step]
+const ABOUT = {
+  'runelite-stretched-mode': 'Makes RuneLite fill the stream.',
+  'pointer-speed': 'Changes the mouse speed while you stream.',
+  'smooth-scroll': 'Makes trackpad scrolling glide, and bounce in Edge and Chrome.',
+  'app-variants': 'Keeps a "(monitors on)" version of every Sunshine app.',
+};
+
+// Number settings: [min, max, step, what it means]
 const RANGES = {
-  'pointer-speed': { speed: [1, 20, 1] },
-  'smooth-scroll': { speed: [0.25, 4, 0.25], glide: [0, 3, 0.1] },
+  'pointer-speed': {
+    speed: [1, 20, 1, '10 is normal speed, 12 is 1.5x, 14 is 2x and 20 is 3.5x.'],
+  },
+  'smooth-scroll': {
+    speed: [0.25, 4, 0.25, 'How far a swipe scrolls. 1 is about the same as on iPadOS, 2 is twice as far.'],
+    glide: [0, 3, 0.1, 'How long a flick keeps going. 0 stops soonest. Higher glides longer, but bounces back later.'],
+  },
 };
 
 const readMods = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'mods.json'), 'utf8').replace(/^\uFEFF/, ''));
@@ -17,10 +29,10 @@ export function load(dir) {
   return Object.entries(readMods(dir))
     .filter(([mod]) => fs.existsSync(path.join(dir, 'mods', `${mod}.ps1`)))
     .flatMap(([mod, settings]) => [
-      { mod, key: 'enabled', value: settings.enabled === true },
+      { mod, key: 'enabled', value: settings.enabled === true, about: ABOUT[mod] ?? 'Your own mod.' },
       ...Object.entries(RANGES[mod] ?? {})
         .filter(([key]) => typeof settings[key] === 'number')
-        .map(([key, range]) => ({ mod, key, range, value: settings[key] })),
+        .map(([key, range]) => ({ mod, key, range, value: settings[key], about: range[3] })),
     ]);
 }
 
@@ -37,6 +49,11 @@ function step({ range, value }, by) {
   if (!range) return !value;
   const [min, max, size] = range;
   return Number(Math.min(max, Math.max(min, value + by * size)).toFixed(2));
+}
+
+function Slider({ range: [min, max], value }) {
+  const at = Math.round(((Math.min(max, Math.max(min, value)) - min) / (max - min)) * 23);
+  return h(Text, null, h(Text, { color: 'yellow' }, `${'━'.repeat(at)}●`), h(Text, { color: 'gray' }, '─'.repeat(23 - at)), `  ${value}`);
 }
 
 export function App({ dir }) {
@@ -78,8 +95,9 @@ export function App({ dir }) {
       rows.length ? rows.map((row, i) => h(Text, { key: `${row.mod}.${row.key}`, color: i === at ? 'yellow' : undefined },
         i === at ? '› ' : '  ',
         (row.range ? `  ${row.key}` : row.mod).padEnd(26),
-        row.range ? row.value : h(Text, { color: row.value ? 'green' : 'gray' }, row.value ? 'on' : 'off'),
+        row.range ? h(Slider, row) : h(Text, { color: row.value ? 'green' : 'gray' }, row.value ? 'on' : 'off'),
         changed.has(i) ? ' *' : '')) : h(Text, null, 'No mods installed.')),
+    rows.length > 0 && h(Box, { marginBottom: 1 }, h(Text, { color: 'cyan' }, rows[at].about)),
     h(Text, { dimColor: !note }, note || '↑↓ move   ←→ change   s save   q quit'));
 }
 

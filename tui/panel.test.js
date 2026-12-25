@@ -34,7 +34,9 @@ test('changes only the edited settings, on save', async () => {
     assert.doesNotMatch(frame, /missing/);
     const [up, down, right] = ['\x1b[A', '\x1b[B', '\x1b[C'];
     await press(down, right, up, up, right); // Speed is at its maximum; glide goes up a step.
-    assert.match(frame, /glide +1\.7 \*/);
+    assert.match(frame, /glide +━+●─+ +1\.7 \*/);
+    assert.match(frame, /How long a flick keeps going/);
+    if (process.env.SHOW) console.log(frame);
     assert.equal(fs.readFileSync(file, 'utf8'), before);
     await press('s');
     assert.match(frame, /Saved/);
