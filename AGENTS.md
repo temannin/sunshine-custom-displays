@@ -140,6 +140,14 @@ See the [README](README.md) for installation, streaming modes, and recovery step
 - `pointer-speed` sets the pointer speed with `SPI_SETMOUSESPEED` without saving it to the user's
   settings, and only for the names in its `clients` list (`SUNSHINE_CLIENT_NAME`; empty means every
   client). Undo leaves the speed alone if it is no longer the one the mod set.
+- `smooth-scroll` starts a hidden helper (`-Phase Run`, recorded in its state file by PID and start time;
+  undo stops it) that replays wheel notches as smooth movement: in `touchpadApps` as two-finger swipes with
+  `CreateSyntheticPointerDevice2` (`PT_TOUCHPAD`, Windows 11), elsewhere as small `SendInput` wheel steps.
+  Swipes in an app that gets them as wheel messages hung inside Windows while the hook held events back. A
+  `WH_MOUSE_LL` hook holds the notches back and Raw Input tells a device's notches from the swipes' own
+  wheel events, which have no device. Injecting can wait for the hook, so the hook only queues work and
+  never takes a lock. `ScrollMotion` holds the motion logic without any Windows calls; test it with
+  `tests/SmoothScroll.Tests.ps1`. The helper logs to `state\mods\smooth-scroll.log`.
 - At an interactive console, `install.ps1` downloads `mods/catalog.json` from its own `-Repository` and
   `-Ref` (`Read-Mods`), and runs the chosen mod's `install.ps1` from there as a script block, with
   `-Uninstall` to remove it. A mod is installed when `mods\<name>.ps1` exists in the install directory,

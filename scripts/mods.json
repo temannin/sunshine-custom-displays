@@ -10,5 +10,13 @@
     "apps": [],
     "speed": 12,
     "clients": ["iPad"]
+  },
+  "smooth-scroll": {
+    "enabled": false,
+    "apps": ["Desktop"],
+    "speed": 1,
+    "glide": 1.6,
+    "touchpadApps": ["msedge", "chrome"],
+    "clients": ["iPad"]
   }
 }

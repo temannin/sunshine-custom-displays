@@ -122,6 +122,13 @@ list empty to run it for every app. Settings live in `C:\ProgramData\SunshineVir
   irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/mods/pointer-speed/install.ps1 | iex
   ```
 
+- **[`smooth-scroll`](mods/smooth-scroll/README.md)** makes trackpad scrolling from a client named `iPad`
+  glide and bounce much as it does on iPadOS, in the `Desktop` app. It needs Windows 11:
+
+  ```powershell
+  irm https://raw.githubusercontent.com/temannin/sunshine-custom-displays/main/mods/smooth-scroll/install.ps1 | iex
+  ```
+
 ### Your own mods
 
 > **At your own risk.** Your own mods run as administrator every time a stream starts and ends. They are
